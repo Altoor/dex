@@ -92,6 +92,7 @@ static void button_task(void *arg)
     bool stable[2] = {false, false};
     TickType_t press_start[2] = {0, 0};
 
+    bool boot_long_fired = false;
     bool pwr_pending_single = false;
     TickType_t pwr_pending_since = 0;
     bool pwr_second_press = false;
@@ -125,12 +126,15 @@ static void button_task(void *arg)
                         pwr_second_press = pwr_pending_single;
                         pwr_pending_single = false;
                         pwr_long_fired = false;
+                    } else {
+                        boot_long_fired = false;
                     }
                 } else {
                     TickType_t held = now - press_start[i];
 
                     if (i == 0) {
-                        if (!reset_fired && held < pdMS_TO_TICKS(BOARD_CLICK_MAX_MS)) {
+                        if (!reset_fired && !boot_long_fired &&
+                            held < pdMS_TO_TICKS(BOARD_CLICK_MAX_MS)) {
                             ESP_LOGI(TAG, "BOOT click");
                             emit(BOARD_EVENT_BOOT_CLICK);
                         }
@@ -164,6 +168,15 @@ static void button_task(void *arg)
             pwr_pending_single = false;
             ESP_LOGI(TAG, "PWR single click");
             emit(BOARD_EVENT_PWR_SINGLE);
+        }
+
+        /* Long BOOT press opens the device menu. Suppress it while PWR is held
+         * too, so the factory-reset combo still wins. */
+        if (stable[0] && !stable[1] && !reset_fired && !boot_long_fired &&
+            (now - press_start[0]) >= pdMS_TO_TICKS(BOARD_BOOT_LONG_MS)) {
+            boot_long_fired = true;
+            ESP_LOGI(TAG, "BOOT long press");
+            emit(BOARD_EVENT_BOOT_LONG);
         }
 
         /* Long PWR press fires while the button is still down. Suppress it

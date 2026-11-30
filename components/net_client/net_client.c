@@ -1,5 +1,6 @@
 #include "net_client.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,11 +97,23 @@ static void clear_error(void)
 
 /* -------------------------------------------------------------- helpers -- */
 
+/* printf into a fixed buffer and report truncation instead of hiding it. */
+static bool format_string(char *out, size_t len, const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int written = vsnprintf(out, len, fmt, args);
+    va_end(args);
+    return written >= 0 && (size_t)written < len;
+}
+
 static void build_auth(const app_config_t *cfg, bool dynamic, char *out,
                        size_t len)
 {
     const char *key = dynamic ? cfg->dynamic_key : cfg->standard_key;
-    snprintf(out, len, "Bearer %s", key);
+    if (!format_string(out, len, "Bearer %s", key)) {
+        out[0] = '\0';
+    }
 }
 
 /*
@@ -251,8 +264,11 @@ static bool is_terminal(const char *status)
 static void poll_one(int index, const app_config_t *cfg)
 {
     char url[512];
-    snprintf(url, sizeof(url), "%s/api/hooks/%s/requests/%s", cfg->server_url,
-             cfg->dynamic_slug, s_slots[index].id);
+    if (!format_string(url, sizeof(url), "%s/api/hooks/%s/requests/%s",
+                       cfg->server_url, cfg->dynamic_slug, s_slots[index].id)) {
+        ESP_LOGW(TAG, "status URL too long");
+        return;
+    }
 
     char auth[APP_CONFIG_KEY_MAX + 8];
     build_auth(cfg, true, auth, sizeof(auth));
@@ -365,8 +381,10 @@ static esp_err_t post_recording(recorder_item_t *item, const app_config_t *cfg,
     request_id[0] = '\0';
 
     char url[512];
-    snprintf(url, sizeof(url), "%s/api/hooks/%s", cfg->server_url,
-             cfg->dynamic_slug);
+    if (!format_string(url, sizeof(url), "%s/api/hooks/%s", cfg->server_url,
+                       cfg->dynamic_slug)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
 
     char preamble[512];
     int pre_len = snprintf(preamble, sizeof(preamble),
@@ -525,6 +543,21 @@ static void drain_queue(const app_config_t *cfg)
             continue;
         }
 
+        if (err == ESP_ERR_INVALID_SIZE) {
+            /* Corrupt or oversized file on the card: retrying can never
+             * succeed, so drop it and make the failure visible. */
+            set_error("recording too large");
+
+            app_result_t res = {0};
+            snprintf(res.request_id, sizeof(res.request_id), "(local)");
+            snprintf(res.status, sizeof(res.status), "failed");
+            snprintf(res.error, sizeof(res.error), "recording too large");
+            app_config_set_result(&res);
+
+            recorder_item_drop(item);
+            continue;
+        }
+
         if (err == ESP_OK && status >= 400 && status < 500) {
             char msg[NET_ERROR_MAX];
             snprintf(msg, sizeof(msg), "upload rejected (HTTP %d)", status);
@@ -547,6 +580,11 @@ static void drain_queue(const app_config_t *cfg)
             snprintf(msg, sizeof(msg), "server error (HTTP %d)", status);
         }
         set_error(msg);
+
+        /* Keep the recording queued for the next kick, but drop our uploader
+         * reference. If the menu cleared the queue while this attempt was in
+         * flight, this is what finally frees it. */
+        recorder_item_release(item);
         break;
     }
 }
@@ -560,9 +598,13 @@ static void fetch_todo(const app_config_t *cfg)
     }
 
     char url[512];
-    snprintf(url, sizeof(url),
-             "%s/api/v1/todos?done=false&limit=1&includeArchived=false",
-             cfg->server_url);
+    if (!format_string(
+            url, sizeof(url),
+            "%s/api/v1/todos?done=false&limit=1&includeArchived=false",
+            cfg->server_url)) {
+        ESP_LOGW(TAG, "todo URL too long");
+        return;
+    }
 
     char auth[APP_CONFIG_KEY_MAX + 8];
     build_auth(cfg, false, auth, sizeof(auth));
@@ -640,7 +682,11 @@ static void patch_todo(const char *id, bool done)
     }
 
     char url[256];
-    snprintf(url, sizeof(url), "%s/api/v1/todos/%s", cfg.server_url, id);
+    if (!format_string(url, sizeof(url), "%s/api/v1/todos/%s", cfg.server_url,
+                       id)) {
+        ESP_LOGW(TAG, "todo update URL too long");
+        return;
+    }
 
     esp_http_client_config_t http_cfg = {
         .url = url,

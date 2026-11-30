@@ -164,7 +164,8 @@
   <form id="rolodex" autocomplete="off">
     <h2>Rolodex</h2>
     <label for="server_url">Server URL
-      <input id="server_url" name="server_url" maxlength="159" placeholder="http://192.168.1.40:4000" required>
+      <input id="server_url" name="server_url" maxlength="159" placeholder="https://host.tailnet.ts.net" required>
+      <span class="hint">Use a host reachable from this Wi-Fi: a LAN IP, a Tailscale MagicDNS name, or a tailnet 100.x address. HTTPS is validated against the built-in CA bundle, so the device clock must be synced (automatic when online).</span>
     </label>
     <label for="standard_key">Standard API key
       <input id="standard_key" name="standard_key" maxlength="191" placeholder="Leave blank to keep the saved key">

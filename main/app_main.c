@@ -10,6 +10,7 @@
 #include "nvs_flash.h"
 #include "recorder.h"
 #include "storage.h"
+#include "time_sync.h"
 #include "ui.h"
 #include "web_server.h"
 #include "wifi_manager.h"
@@ -31,6 +32,9 @@ static void on_wifi_event(void)
 {
     ui_notify_wifi_changed();
     if (wifi_manager_sta_connected()) {
+        /* HTTPS endpoints (including Tailscale MagicDNS names) need a valid
+         * wall clock for certificate validation. */
+        time_sync_start();
         net_client_kick(NET_KICK_WIFI);
     }
 }

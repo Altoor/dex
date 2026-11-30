@@ -38,6 +38,7 @@ static const char *TAG = "ui";
 typedef enum {
     UI_EVENT_REFRESH = 0,
     UI_EVENT_BOOT,
+    UI_EVENT_BOOT_LONG,
     UI_EVENT_PWR_SINGLE,
     UI_EVENT_PWR_DOUBLE,
     UI_EVENT_PWR_LONG,
@@ -57,6 +58,7 @@ typedef struct {
 
 typedef enum {
     SCREEN_HOME = 0,
+    SCREEN_MENU,
     SCREEN_SETTINGS,
     SCREEN_POWERING_OFF,
     SCREEN_RESETTING,
@@ -79,6 +81,55 @@ static bool s_override_done;
 static bool s_patch_inflight;
 static char s_patch_todo_id[NET_TODO_ID_MAX];
 static bool s_force_next_render;
+
+/* ---------------------------------------------------------------- menu ---- */
+
+#define MENU_VISIBLE_ITEMS 3
+
+typedef enum {
+    MENU_KIND_ACTION = 0,
+    MENU_KIND_BACK,
+} menu_kind_t;
+
+typedef struct {
+    const char *label;
+    const char *hint;
+    menu_kind_t kind;
+    bool confirm;
+    const char *confirm_title;
+    const char *confirm_hint;
+    esp_err_t (*action)(char *message, size_t message_len);
+} menu_item_t;
+
+static esp_err_t menu_clear_recordings(char *message, size_t message_len);
+
+/*
+ * Add a menu option here. Navigation, confirmation and rendering are generic;
+ * a new option only needs a row in this table and, usually, one action.
+ */
+static const menu_item_t k_menu_items[] = {
+    {
+        .label = "Clear recordings",
+        .hint = "delete all queued audio",
+        .kind = MENU_KIND_ACTION,
+        .confirm = true,
+        .confirm_title = "Clear all recordings?",
+        .confirm_hint = "Deletes every recording on the card and in RAM.",
+        .action = menu_clear_recordings,
+    },
+    {
+        .label = "Back to home",
+        .hint = "return to the main screen",
+        .kind = MENU_KIND_BACK,
+    },
+};
+
+#define MENU_ITEM_COUNT (sizeof(k_menu_items) / sizeof(k_menu_items[0]))
+
+static size_t s_menu_index;
+static size_t s_menu_top;
+static bool s_menu_confirm;
+static char s_menu_message[64];
 
 static void post_event(ui_event_type_t type, int x, int y)
 {
@@ -207,9 +258,11 @@ static void draw_home(void)
         gfx_draw_text_centered(&s_canvas, 148, status, 1, GFX_BLACK);
     }
 
-    gfx_draw_text_centered(&s_canvas, 163,
-                           rec.available ? "BOOT: record" : "microphone unavailable",
-                           1, GFX_BLACK);
+    const char *boot_hint = rec.recording
+                                ? "BOOT: stop   PWR: cancel"
+                                : (rec.available ? "BOOT: record   hold: menu"
+                                                 : "microphone unavailable");
+    gfx_draw_text_centered(&s_canvas, 163, boot_hint, 1, GFX_BLACK);
     gfx_draw_text_centered(&s_canvas, 175, "PWR: sync   2x PWR: settings", 1,
                            GFX_BLACK);
     gfx_draw_text_centered(&s_canvas, 187, "hold both 15s: reset", 1, GFX_BLACK);
@@ -313,11 +366,88 @@ static void draw_resetting(void)
     gfx_draw_text_centered(&s_canvas, 118, "restarting...", 1, GFX_BLACK);
 }
 
+static void menu_keep_selection_visible(void)
+{
+    if (s_menu_index < s_menu_top) {
+        s_menu_top = s_menu_index;
+    } else if (s_menu_index >= s_menu_top + MENU_VISIBLE_ITEMS) {
+        s_menu_top = s_menu_index - MENU_VISIBLE_ITEMS + 1;
+    }
+
+    if (MENU_ITEM_COUNT <= MENU_VISIBLE_ITEMS) {
+        s_menu_top = 0;
+    } else if (s_menu_top > MENU_ITEM_COUNT - MENU_VISIBLE_ITEMS) {
+        s_menu_top = MENU_ITEM_COUNT - MENU_VISIBLE_ITEMS;
+    }
+}
+
+static void draw_menu(void)
+{
+    gfx_clear(&s_canvas, GFX_WHITE);
+    gfx_draw_text(&s_canvas, 8, 10, "Menu", 2, GFX_BLACK);
+    gfx_fill_rect(&s_canvas, 0, 34, BOARD_EPD_WIDTH, 1, GFX_BLACK);
+
+    const menu_item_t *item = &k_menu_items[s_menu_index];
+
+    if (s_menu_confirm) {
+        gfx_draw_text_wrapped(&s_canvas, 8, 48, BOARD_EPD_WIDTH - 16,
+                              item->confirm_title, 2, 2, GFX_BLACK);
+        gfx_draw_text_wrapped(&s_canvas, 8, 92, BOARD_EPD_WIDTH - 16,
+                              item->confirm_hint, 1, 3, GFX_BLACK);
+        gfx_fill_rect(&s_canvas, 0, 160, BOARD_EPD_WIDTH, 1, GFX_BLACK);
+        gfx_draw_text_centered(&s_canvas, 170, "PWR: yes    BOOT: no", 1,
+                               GFX_BLACK);
+        return;
+    }
+
+    int row_y = 44;
+    for (size_t i = s_menu_top;
+         i < MENU_ITEM_COUNT && i < s_menu_top + MENU_VISIBLE_ITEMS; i++) {
+        bool selected = i == s_menu_index;
+        const menu_item_t *row = &k_menu_items[i];
+
+        if (selected) {
+            gfx_fill_rect(&s_canvas, 4, row_y - 3, BOARD_EPD_WIDTH - 8, 32,
+                          GFX_BLACK);
+        }
+
+        gfx_color_t ink = selected ? GFX_WHITE : GFX_BLACK;
+        gfx_draw_text(&s_canvas, 10, row_y, row->label, 2, ink);
+        gfx_draw_text(&s_canvas, 10, row_y + 17, row->hint, 1, ink);
+        row_y += 36;
+    }
+
+    /* Show a scroll hint when the table is taller than the window. */
+    if (MENU_ITEM_COUNT > MENU_VISIBLE_ITEMS) {
+        char pos[16];
+        snprintf(pos, sizeof(pos), "%u/%u", (unsigned)(s_menu_index + 1),
+                 (unsigned)MENU_ITEM_COUNT);
+        gfx_draw_text(&s_canvas, BOARD_EPD_WIDTH - 8 - gfx_text_width(pos, 1),
+                      11, pos, 1, GFX_BLACK);
+    }
+
+    gfx_fill_rect(&s_canvas, 0, 158, BOARD_EPD_WIDTH, 1, GFX_BLACK);
+
+    if (s_menu_message[0] != '\0') {
+        gfx_draw_text_centered(&s_canvas, 166, s_menu_message, 1, GFX_BLACK);
+        gfx_draw_text_centered(&s_canvas, 181, "BOOT: next   PWR: select", 1,
+                               GFX_BLACK);
+    } else {
+        gfx_draw_text_centered(&s_canvas, 168, "BOOT: next   PWR: select", 1,
+                               GFX_BLACK);
+        gfx_draw_text_centered(&s_canvas, 182, "hold BOOT: close menu", 1,
+                               GFX_BLACK);
+    }
+}
+
 static void render_current(bool force)
 {
     switch (s_screen) {
     case SCREEN_HOME:
         draw_home();
+        break;
+    case SCREEN_MENU:
+        draw_menu();
         break;
     case SCREEN_SETTINGS:
         draw_settings();
@@ -396,6 +526,98 @@ static void handle_boot(void)
     }
 
     recorder_start();
+}
+
+static esp_err_t menu_clear_recordings(char *message, size_t message_len)
+{
+    recorder_status_t rec;
+    recorder_get_status(&rec);
+    if (rec.recording) {
+        snprintf(message, message_len, "stop recording first");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint32_t removed = 0;
+    esp_err_t err = recorder_clear_all(&removed);
+    if (err != ESP_OK) {
+        snprintf(message, message_len, "clear failed: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    snprintf(message, message_len, "cleared %u recording%s", (unsigned)removed,
+             removed == 1 ? "" : "s");
+    return ESP_OK;
+}
+
+static void open_menu(void)
+{
+    recorder_status_t rec;
+    recorder_get_status(&rec);
+    if (rec.recording) {
+        return;
+    }
+
+    s_menu_index = 0;
+    s_menu_top = 0;
+    s_menu_confirm = false;
+    s_menu_message[0] = '\0';
+    s_screen = SCREEN_MENU;
+    render_current(true);
+}
+
+static void close_menu(void)
+{
+    s_menu_confirm = false;
+    s_screen = SCREEN_HOME;
+    render_current(false);
+}
+
+static void menu_next(void)
+{
+    if (s_menu_confirm) {
+        s_menu_confirm = false;
+        s_menu_message[0] = '\0';
+        render_current(false);
+        return;
+    }
+
+    s_menu_message[0] = '\0';
+    s_menu_index = (s_menu_index + 1) % MENU_ITEM_COUNT;
+    menu_keep_selection_visible();
+    render_current(false);
+}
+
+static void menu_select(void)
+{
+    const menu_item_t *item = &k_menu_items[s_menu_index];
+
+    if (s_menu_confirm) {
+        s_menu_confirm = false;
+        if (item->action != NULL) {
+            item->action(s_menu_message, sizeof(s_menu_message));
+        }
+        render_current(true);
+        return;
+    }
+
+    if (item->kind == MENU_KIND_BACK) {
+        close_menu();
+        return;
+    }
+
+    if (item->confirm) {
+        s_menu_confirm = true;
+        s_menu_message[0] = '\0';
+        render_current(true);
+        return;
+    }
+
+    s_menu_message[0] = '\0';
+    if (item->action != NULL) {
+        item->action(s_menu_message, sizeof(s_menu_message));
+    }
+    render_current(true);
 }
 
 static void handle_checkmark(void)
@@ -499,12 +721,24 @@ static void ui_task(void *arg)
         case UI_EVENT_BOOT:
             if (s_screen == SCREEN_HOME) {
                 handle_boot();
+            } else if (s_screen == SCREEN_MENU) {
+                menu_next();
+            }
+            break;
+
+        case UI_EVENT_BOOT_LONG:
+            if (s_screen == SCREEN_HOME) {
+                open_menu();
+            } else if (s_screen == SCREEN_MENU) {
+                close_menu();
             }
             break;
 
         case UI_EVENT_PWR_SINGLE:
             if (s_screen == SCREEN_SETTINGS) {
                 close_settings();
+            } else if (s_screen == SCREEN_MENU) {
+                menu_select();
             } else if (s_screen == SCREEN_HOME) {
                 recorder_status_t rec;
                 recorder_get_status(&rec);
@@ -598,6 +832,9 @@ static void on_board_event(board_event_t event)
     switch (event) {
     case BOARD_EVENT_BOOT_CLICK:
         post_event(UI_EVENT_BOOT, 0, 0);
+        break;
+    case BOARD_EVENT_BOOT_LONG:
+        post_event(UI_EVENT_BOOT_LONG, 0, 0);
         break;
     case BOARD_EVENT_PWR_SINGLE:
         post_event(UI_EVENT_PWR_SINGLE, 0, 0);

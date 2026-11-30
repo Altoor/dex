@@ -52,6 +52,7 @@
 
 typedef enum {
     BOARD_EVENT_BOOT_CLICK = 0,
+    BOARD_EVENT_BOOT_LONG,
     BOARD_EVENT_PWR_SINGLE,
     BOARD_EVENT_PWR_DOUBLE,
     BOARD_EVENT_PWR_LONG,
@@ -60,6 +61,7 @@ typedef enum {
 } board_event_t;
 
 #define BOARD_FACTORY_RESET_HOLD_MS 15000
+#define BOARD_BOOT_LONG_MS          4000
 #define BOARD_PWR_LONG_MS           3000
 #define BOARD_DOUBLE_CLICK_MS       350
 #define BOARD_CLICK_MAX_MS          1000

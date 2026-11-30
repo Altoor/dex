@@ -50,3 +50,15 @@ size_t recorder_item_size(const recorder_item_t *item);
 void recorder_item_sent(recorder_item_t *item);
 /* Permanent failure (bad request): remove and delete so it is not retried. */
 void recorder_item_drop(recorder_item_t *item);
+/* Transient failure: release the uploader reference but keep the item queued. */
+void recorder_item_release(recorder_item_t *item);
+
+/*
+ * Delete every queued recording (SD and RAM) and any leftover recording files
+ * in the SD recording directory. Refuses with ESP_ERR_INVALID_STATE while a
+ * capture session is active. If `removed` is non-NULL it receives the number of
+ * queued items removed. An item currently being uploaded is unlinked from the
+ * queue immediately and its storage is released by the uploader when it
+ * finishes, so this never frees memory/read files underneath the network task.
+ */
+esp_err_t recorder_clear_all(uint32_t *removed);

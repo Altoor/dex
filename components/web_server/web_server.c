@@ -1,9 +1,11 @@
 #include "web_server.h"
 
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "app_config.h"
 #include "battery.h"
@@ -44,6 +46,18 @@ static void schedule_reboot(void)
     }
 }
 
+static void set_security_headers(httpd_req_t *req)
+{
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+    httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
+    httpd_resp_set_hdr(
+        req, "Content-Security-Policy",
+        "default-src 'self'; style-src 'unsafe-inline'; "
+        "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
+        "form-action 'self'");
+}
+
 static esp_err_t send_json(httpd_req_t *req, cJSON *root)
 {
     char *text = cJSON_PrintUnformatted(root);
@@ -53,9 +67,26 @@ static esp_err_t send_json(httpd_req_t *req, cJSON *root)
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    set_security_headers(req);
     esp_err_t err = httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
     cJSON_free(text);
     return err;
+}
+
+/*
+ * State-changing handlers only accept real JSON. Browsers cannot send this
+ * Content-Type cross-origin without a CORS preflight, which the server never
+ * approves, so this blocks simple cross-site form POSTs.
+ */
+static bool request_is_json(httpd_req_t *req)
+{
+    char type[64];
+    if (httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) !=
+        ESP_OK) {
+        return false;
+    }
+    return strncasecmp(type, "application/json", strlen("application/json")) ==
+           0;
 }
 
 static esp_err_t send_error(httpd_req_t *req, const char *status, const char *message)
@@ -76,6 +107,7 @@ static esp_err_t root_get(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    set_security_headers(req);
     size_t len = (size_t)(index_html_end - index_html_start);
     return httpd_resp_send(req, (const char *)index_html_start, (ssize_t)len);
 }
@@ -274,17 +306,118 @@ static esp_err_t read_json_body(httpd_req_t *req, cJSON **out)
     return ESP_OK;
 }
 
-static void copy_json_string(cJSON *root, const char *name, char *dst,
+static bool valid_server_url(const char *url)
+{
+    if (url == NULL || url[0] == '\0') {
+        return true;
+    }
+
+    size_t prefix = 0;
+    if (strncmp(url, "http://", 7) == 0) {
+        prefix = 7;
+    } else if (strncmp(url, "https://", 8) == 0) {
+        prefix = 8;
+    } else {
+        return false;
+    }
+
+    if (strlen(url) <= prefix) {
+        return false;
+    }
+
+    /* No whitespace/control characters: they break URL parsing and could be
+     * used for header or request-line injection. */
+    for (const unsigned char *p = (const unsigned char *)url; *p != '\0'; p++) {
+        if (*p <= 0x20 || *p == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_slug(const char *slug)
+{
+    if (slug == NULL || slug[0] == '\0') {
+        return true;
+    }
+    for (const unsigned char *p = (const unsigned char *)slug; *p != '\0'; p++) {
+        if (!(isalnum(*p) || *p == '-' || *p == '_' || *p == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_key(const char *key)
+{
+    for (const unsigned char *p = (const unsigned char *)key; *p != '\0'; p++) {
+        if (*p < 0x20 || *p == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_state(const char *state)
+{
+    for (const unsigned char *p = (const unsigned char *)state; *p != '\0'; p++) {
+        if (*p == '\r' || *p == '\n') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Returns false for a non-string or a value that would be truncated. */
+static bool copy_json_string(cJSON *root, const char *name, char *dst,
                              size_t dst_len)
 {
     cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
-    if (cJSON_IsString(item)) {
-        snprintf(dst, dst_len, "%s", item->valuestring);
+    if (item == NULL) {
+        return true;
     }
+    if (!cJSON_IsString(item) || item->valuestring == NULL) {
+        return false;
+    }
+
+    size_t len = strlen(item->valuestring);
+    if (len >= dst_len) {
+        return false;
+    }
+    memcpy(dst, item->valuestring, len + 1);
+    return true;
+}
+
+/* An empty/missing key means "keep the saved key". */
+static bool copy_json_key(cJSON *root, const char *name, char *dst,
+                          size_t dst_len)
+{
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
+    if (item == NULL) {
+        return true;
+    }
+    if (!cJSON_IsString(item) || item->valuestring == NULL) {
+        return false;
+    }
+    if (item->valuestring[0] == '\0') {
+        return true;
+    }
+
+    size_t len = strlen(item->valuestring);
+    if (len >= dst_len || !valid_key(item->valuestring)) {
+        return false;
+    }
+    memcpy(dst, item->valuestring, len + 1);
+    return true;
 }
 
 static esp_err_t settings_post(httpd_req_t *req)
 {
+    if (!request_is_json(req)) {
+        return send_error(req, "415 Unsupported Media Type",
+                          "Content-Type must be application/json");
+    }
+
     cJSON *root = NULL;
     esp_err_t err = read_json_body(req, &root);
     if (err != ESP_OK) {
@@ -294,20 +427,16 @@ static esp_err_t settings_post(httpd_req_t *req)
     app_config_t cfg;
     app_config_get(&cfg);
 
-    copy_json_string(root, "server_url", cfg.server_url, sizeof(cfg.server_url));
-    copy_json_string(root, "dynamic_slug", cfg.dynamic_slug, sizeof(cfg.dynamic_slug));
-    copy_json_string(root, "state", cfg.state, sizeof(cfg.state));
-
-    cJSON *std_key = cJSON_GetObjectItemCaseSensitive(root, "standard_key");
-    if (cJSON_IsString(std_key) && std_key->valuestring[0] != '\0') {
-        snprintf(cfg.standard_key, sizeof(cfg.standard_key), "%s",
-                 std_key->valuestring);
-    }
-    cJSON *dyn_key = cJSON_GetObjectItemCaseSensitive(root, "dynamic_key");
-    if (cJSON_IsString(dyn_key) && dyn_key->valuestring[0] != '\0') {
-        snprintf(cfg.dynamic_key, sizeof(cfg.dynamic_key), "%s",
-                 dyn_key->valuestring);
-    }
+    bool fields_ok =
+        copy_json_string(root, "server_url", cfg.server_url,
+                         sizeof(cfg.server_url)) &&
+        copy_json_string(root, "dynamic_slug", cfg.dynamic_slug,
+                         sizeof(cfg.dynamic_slug)) &&
+        copy_json_string(root, "state", cfg.state, sizeof(cfg.state)) &&
+        copy_json_key(root, "standard_key", cfg.standard_key,
+                      sizeof(cfg.standard_key)) &&
+        copy_json_key(root, "dynamic_key", cfg.dynamic_key,
+                      sizeof(cfg.dynamic_key));
 
     cJSON *clear_std = cJSON_GetObjectItemCaseSensitive(root, "clear_standard_key");
     if (cJSON_IsTrue(clear_std)) {
@@ -320,12 +449,21 @@ static esp_err_t settings_post(httpd_req_t *req)
 
     cJSON_Delete(root);
 
-    /* Light validation: only absolute HTTP(S) URLs make sense. */
-    if (cfg.server_url[0] != '\0' &&
-        strncmp(cfg.server_url, "http://", 7) != 0 &&
-        strncmp(cfg.server_url, "https://", 8) != 0) {
+    if (!fields_ok) {
         return send_error(req, "400 Bad Request",
-                          "server_url must start with http:// or https://");
+                          "invalid or oversized settings field");
+    }
+    if (!valid_server_url(cfg.server_url)) {
+        return send_error(req, "400 Bad Request",
+                          "server_url must be an absolute http:// or https:// URL");
+    }
+    if (!valid_slug(cfg.dynamic_slug)) {
+        return send_error(req, "400 Bad Request",
+                          "dynamic_slug may only contain letters, digits, '-', '_' or '.'");
+    }
+    if (!valid_state(cfg.state)) {
+        return send_error(req, "400 Bad Request",
+                          "state must not contain line breaks");
     }
 
     err = app_config_save(&cfg);
@@ -348,6 +486,11 @@ static esp_err_t settings_post(httpd_req_t *req)
 
 static esp_err_t wifi_post(httpd_req_t *req)
 {
+    if (!request_is_json(req)) {
+        return send_error(req, "415 Unsupported Media Type",
+                          "Content-Type must be application/json");
+    }
+
     cJSON *root = NULL;
     esp_err_t err = read_json_body(req, &root);
     if (err != ESP_OK) {
@@ -390,6 +533,11 @@ static esp_err_t wifi_post(httpd_req_t *req)
 
 static esp_err_t reset_post(httpd_req_t *req)
 {
+    if (!request_is_json(req)) {
+        return send_error(req, "415 Unsupported Media Type",
+                          "Content-Type must be application/json");
+    }
+
     /* Drain any body so the connection closes cleanly. */
     char scratch[64];
     int remaining = req->content_len;

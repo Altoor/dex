@@ -21,9 +21,14 @@ offline. Power and e-paper refreshes are treated as scarce resources.
 - **PWR** single click runs all checks (API first), then redraws. **PWR** double
   click toggles the QR/settings screen. Touch: gear opens/closes settings, the
   checkmark on the home screen completes the todo.
+- Hold **BOOT for 4 seconds** to open the device menu. Short **BOOT** taps move
+  to the next option and **PWR** selects it. The first option deletes all queued
+  recordings (with a confirmation step); the last option returns home.
 - Settings page configures server URL, standard API key, dynamic API name,
   dynamic API key, and the `state` string sent with each recording. It also
   shows device status, battery, queue length, and the last dynamic API result.
+  The server URL may be a LAN address, a **Tailscale MagicDNS** name such as
+  `https://host.tailnet.ts.net`, or a tailnet `100.x.y.z` address.
 - The SoftAP, captive DNS and settings HTTP server run **only** while the
   QR/settings screen is visible.
 - Battery indicator in the top row while charging; battery voltage/percentage
@@ -32,7 +37,8 @@ offline. Power and e-paper refreshes are treated as scarce resources.
   (on battery the power latch cuts the board completely).
 - Hold **BOOT + PWR for 15 seconds** to erase all settings and reboot.
 
-See [plan.md](plan.md) for the design and roadmap.
+See [plan.md](plan.md) for the design and roadmap, and [AUDIT.md](AUDIT.md) for
+the security and SOLID audit.
 
 ## Hardware
 
@@ -116,8 +122,19 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
    undo before the update is sent.
 8. Single-click **PWR** to run a manual refresh (drains the queue, polls pending
    statuses, then re-fetches the todo before redrawing).
-9. To wipe everything, hold **BOOT + PWR together for 15 seconds**. The screen
-   shows a factory-reset message and the device reboots.
+9. Hold **BOOT for 4 seconds** to open the menu. Tap **BOOT** to move to the next
+   option and press **PWR** to select it. **Clear recordings** asks for
+   confirmation, then removes queued audio from the card and RAM; **Back to
+   home** leaves the menu. Hold **BOOT** again to close the menu at any time.
+   The menu is unavailable while a recording is in progress; stop it first.
+10. To wipe everything, hold **BOOT + PWR together for 15 seconds**. The screen
+    shows a factory-reset message and the device reboots.
+
+When the device joins Wi-Fi it starts SNTP automatically. This is required for
+`https://` endpoints (including Tailscale MagicDNS names) because TLS
+certificate validation needs a real clock. Tailnet `100.x.y.z` addresses over
+`http://` work without a public time source, and traffic is already encrypted by
+WireGuard.
 
 ## Repository layout
 
@@ -131,6 +148,7 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
 | `components/i2c_bus/` | Shared I²C master bus (touch + codec) |
 | `components/storage/` | microSD mount (optional, 1-bit SDMMC) |
 | `components/battery/` | Battery ADC and charging/USB detection |
+| `components/time_sync/` | SNTP startup for HTTPS certificate validation |
 | `components/recorder/` | ES8311 + I²S capture, WAV, queue (SD first, RAM fallback) |
 | `components/app_config/` | NVS settings and last API result |
 | `components/net_client/` | Todos, PATCH, multipart upload, status polling |

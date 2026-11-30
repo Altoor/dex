@@ -39,6 +39,8 @@ struct recorder_item {
     char path[RECORDER_PATH_MAX];
     uint8_t *data;
     size_t size;
+    int refs;    /* uploader holds a reference between peek() and sent/drop() */
+    bool queued; /* still linked into the FIFO */
 };
 
 typedef enum {
@@ -131,6 +133,8 @@ static void wav_header(uint8_t *h, uint32_t data_bytes)
 static void enqueue_item(recorder_item_t *item)
 {
     item->next = NULL;
+    item->refs = 0;
+    item->queued = true;
 
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -165,41 +169,59 @@ static void free_item(recorder_item_t *item)
     free(item);
 }
 
-static void remove_item(recorder_item_t *item)
+/* Must be called with s_lock held. */
+static bool unlink_item_locked(recorder_item_t *item)
+{
+    recorder_item_t *prev = NULL;
+    for (recorder_item_t *it = s_head; it != NULL; prev = it, it = it->next) {
+        if (it != item) {
+            continue;
+        }
+        if (prev) {
+            prev->next = it->next;
+        } else {
+            s_head = it->next;
+        }
+        if (s_tail == it) {
+            s_tail = prev;
+        }
+        if (s_queued > 0) {
+            s_queued--;
+        }
+        item->queued = false;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Drop the queue reference (and optionally the uploader reference) and free the
+ * item only when nobody else can still be using it. The network worker holds a
+ * reference from recorder_peek() until it calls sent/drop, so clearing the queue
+ * while an upload is in flight is safe.
+ */
+static void release_item(recorder_item_t *item, bool unlink)
 {
     if (item == NULL) {
         return;
     }
 
-    bool found = false;
+    bool free_now = false;
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
-
-    recorder_item_t *prev = NULL;
-    for (recorder_item_t *it = s_head; it != NULL; prev = it, it = it->next) {
-        if (it == item) {
-            if (prev) {
-                prev->next = it->next;
-            } else {
-                s_head = it->next;
-            }
-            if (s_tail == it) {
-                s_tail = prev;
-            }
-            if (s_queued > 0) {
-                s_queued--;
-            }
-            found = true;
-            break;
-        }
+    if (unlink) {
+        unlink_item_locked(item);
     }
-
+    if (item->refs > 0) {
+        item->refs--;
+    }
+    free_now = !item->queued && item->refs == 0;
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
 
-    if (found) {
+    if (free_now) {
         free_item(item);
     }
     /* The network worker notifies the UI after it finishes a drain, so no
@@ -213,6 +235,9 @@ recorder_item_t *recorder_peek(void)
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
     item = s_head;
+    if (item != NULL) {
+        item->refs++;
+    }
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
@@ -245,12 +270,122 @@ size_t recorder_item_size(const recorder_item_t *item)
 
 void recorder_item_sent(recorder_item_t *item)
 {
-    remove_item(item);
+    release_item(item, true);
 }
 
 void recorder_item_drop(recorder_item_t *item)
 {
-    remove_item(item);
+    release_item(item, true);
+}
+
+void recorder_item_release(recorder_item_t *item)
+{
+    release_item(item, false);
+}
+
+esp_err_t recorder_clear_all(uint32_t *removed)
+{
+    if (removed != NULL) {
+        *removed = 0;
+    }
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    recorder_item_t *to_free = NULL;
+    char protect[4][RECORDER_PATH_MAX];
+    int protect_count = 0;
+    uint32_t count = 0;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    /* Hold the lock while checking and detaching so a concurrent
+     * recorder_start() cannot create a .part file between the check and the
+     * directory cleanup below. */
+    if (s_session_active || s_recording) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    recorder_item_t *it = s_head;
+    s_head = NULL;
+    s_tail = NULL;
+    s_queued = 0;
+
+    while (it != NULL) {
+        recorder_item_t *next = it->next;
+        it->next = NULL;
+        it->queued = false;
+        count++;
+
+        if (it->refs > 0) {
+            /* Upload in flight: keep its path until sent/drop releases it. */
+            if (it->path[0] != '\0' &&
+                protect_count < (int)(sizeof(protect) / sizeof(protect[0]))) {
+                snprintf(protect[protect_count], sizeof(protect[0]), "%s",
+                         it->path);
+                protect_count++;
+            }
+        } else {
+            it->next = to_free;
+            to_free = it;
+        }
+        it = next;
+    }
+
+    while (to_free != NULL) {
+        recorder_item_t *next = to_free->next;
+        free_item(to_free);
+        to_free = next;
+    }
+
+    /* Remove orphan recordings that were never loaded into the queue (for
+     * example more files than MAX_SCAN_ITEMS). Keep the lock until the scan is
+     * finished so recorder_start() cannot create a new .part file that we would
+     * delete here. */
+    if (storage_available()) {
+        mkdir(REC_DIR, 0777);
+        DIR *dir = opendir(REC_DIR);
+        if (dir != NULL) {
+            struct dirent *entry;
+            while ((entry = readdir(dir)) != NULL) {
+                const char *name = entry->d_name;
+                size_t len = strlen(name);
+                bool is_recording =
+                    strncmp(name, "rec-", 4) == 0 &&
+                    ((len > 4 && strcmp(name + len - 4, ".wav") == 0) ||
+                     (len > 5 && strcmp(name + len - 5, ".part") == 0));
+                if (!is_recording) {
+                    continue;
+                }
+
+                char path[RECORDER_PATH_MAX];
+                snprintf(path, sizeof(path), "%s/%.30s", REC_DIR, name);
+
+                bool protected = false;
+                for (int i = 0; i < protect_count; i++) {
+                    if (strcmp(path, protect[i]) == 0) {
+                        protected = true;
+                        break;
+                    }
+                }
+                if (!protected) {
+                    remove(path);
+                }
+            }
+            closedir(dir);
+        }
+    }
+
+    xSemaphoreGive(s_lock);
+
+    if (removed != NULL) {
+        *removed = count;
+    }
+
+    ESP_LOGI(TAG, "cleared %u recording(s)", (unsigned)count);
+    notify();
+    return ESP_OK;
 }
 
 static recorder_item_t *item_from_path(const char *path)
@@ -806,20 +941,35 @@ esp_err_t recorder_start(void)
     if (!s_available) {
         return ESP_ERR_NOT_SUPPORTED;
     }
+
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
     if (s_session_active) {
+        if (s_lock) {
+            xSemaphoreGive(s_lock);
+        }
         return ESP_ERR_INVALID_STATE;
     }
-
     s_session_active = true;
     s_recording = true;
+    if (s_lock) {
+        xSemaphoreGive(s_lock);
+    }
 
     /* Drop stale stop/cancel commands left over from an aborted session. */
     xQueueReset(s_cmd_queue);
 
     rec_cmd_t cmd = REC_CMD_START;
     if (xQueueSend(s_cmd_queue, &cmd, 0) != pdTRUE) {
+        if (s_lock) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+        }
         s_session_active = false;
         s_recording = false;
+        if (s_lock) {
+            xSemaphoreGive(s_lock);
+        }
         return ESP_ERR_TIMEOUT;
     }
     notify();
@@ -858,5 +1008,12 @@ void recorder_get_status(recorder_status_t *out)
     out->recording = s_recording;
     out->elapsed_ms = elapsed_ms();
     out->max_ms = RECORDER_MAX_MS;
+
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
     out->queued = s_queued;
+    if (s_lock) {
+        xSemaphoreGive(s_lock);
+    }
 }
