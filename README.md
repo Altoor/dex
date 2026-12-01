@@ -28,7 +28,9 @@ offline. Power and e-paper refreshes are treated as scarce resources.
   dynamic API key, and the `state` string sent with each recording. It also
   shows device status, battery, queue length, and the last dynamic API result.
   The server URL may be a LAN address, a **Tailscale MagicDNS** name such as
-  `https://host.tailnet.ts.net`, or a tailnet `100.x.y.z` address.
+  `https://host.tailnet.ts.net`, or a tailnet `100.x.y.z` address. The last two
+  only work when the device's Wi-Fi network can resolve and route the tailnet
+  (see [Reaching a Tailscale-only service](#reaching-a-tailscale-only-service)).
 - The SoftAP, captive DNS and settings HTTP server run **only** while the
   QR/settings screen is visible.
 - Battery indicator in the top row while charging; battery voltage/percentage
@@ -110,8 +112,10 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
 3. If the device has no Wi-Fi yet, join the open **`dex-XXXX`** network shown on
    the screen. The captive portal usually opens the settings page; otherwise
    scan the QR code or browse to **http://192.168.4.1/**.
-4. Pick a network, enter the password, and tap **Connect**. The device reboots
-   and joins the network.
+4. Pick a network, enter the password, and tap **Save network**. There is no
+   reboot: the device keeps the settings page open and starts joining the
+   network in the background. You can save more networks (for example home,
+   work, and a phone hotspot) from the same page.
 5. On the same settings page, fill in the **Rolodex** section: server URL (for
    example `http://192.168.1.40:4000`), standard API key, dynamic API name
    (slug), dynamic API key, and the state string. Save.
@@ -130,11 +134,58 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
 10. To wipe everything, hold **BOOT + PWR together for 15 seconds**. The screen
     shows a factory-reset message and the device reboots.
 
+### Multiple Wi-Fi networks
+
+The device remembers up to eight networks. On boot, and whenever the current
+connection drops, it scans for visible saved networks and joins the one with the
+strongest signal. Saved networks that are not visible are still tried in the
+order they were saved, so hidden SSIDs keep working. The settings page lists the
+saved networks and lets you remove one with **Remove**; **Forget all saved
+networks** clears every entry and reboots into setup mode. Existing
+single-network firmware is migrated automatically on first boot.
+
+### Power and background work
+
+Background network work is deliberately slow: saved-network reconnects are
+retried every five minutes, and the device checks pending uploads/status and the
+next todo at most every five minutes. Button presses, finished recordings, new
+Wi-Fi connections, and settings-page actions kick an immediate check instead.
+The settings page also refreshes its own status on focus or every five minutes,
+not every few seconds. A background refresh that finds no change does not wake
+the display; the e-paper is only refreshed when what it shows actually changes.
+
 When the device joins Wi-Fi it starts SNTP automatically. This is required for
 `https://` endpoints (including Tailscale MagicDNS names) because TLS
 certificate validation needs a real clock. Tailnet `100.x.y.z` addresses over
 `http://` work without a public time source, and traffic is already encrypted by
-WireGuard.
+WireGuard **if the device can actually reach the tailnet**.
+
+### Reaching a Tailscale-only service
+
+The ESP32 does not run a Tailscale client. A `100.x.y.z` address or a
+`*.ts.net` name only works if the device's normal Wi-Fi network can route and
+resolve it. Tailscale on your phone or laptop does not automatically give the
+device access.
+
+Options, easiest first:
+
+1. **Run the service on the same LAN** and use its LAN address, for example
+   `http://192.168.1.40:4000`. Make sure it listens on `0.0.0.0` and the host
+   firewall allows the port.
+2. **Expose it with Tailscale Funnel** (or another tunnel such as Cloudflare
+   Tunnel or ngrok) and use the resulting public HTTPS URL. Funnel is public;
+   keep the API keys strong and consider restricting access at the service.
+3. **Run a reverse proxy on a LAN machine that is on the tailnet**, for example
+   `socat TCP-LISTEN:8080,fork TCP:100.x.y.z:4000`, and point dex at the proxy's
+   LAN address. This keeps the service tailnet-only.
+4. **Route `100.64.0.0/10` from the LAN** through a Tailscale node with IP
+   forwarding/NAT. This is an advanced router configuration and is not required
+   for the options above.
+
+A MagicDNS `*.ts.net` name also needs the LAN DNS server to forward the tailnet
+domain; otherwise use the numeric `100.x.y.z` address. If HTTPS fails while HTTP
+works, check the serial log for `clock synchronised` — without a valid clock,
+certificate validation cannot succeed.
 
 ## Repository layout
 
@@ -153,7 +204,7 @@ WireGuard.
 | `components/app_config/` | NVS settings and last API result |
 | `components/net_client/` | Todos, PATCH, multipart upload, status polling |
 | `components/qrcodegen/` | Nayuki QR Code generator (MIT) |
-| `components/wifi_manager/` | NVS credentials, STA/AP, scan, captive DNS |
+| `components/wifi_manager/` | Saved networks in NVS, auto-connect, STA/AP, scan, captive DNS |
 | `components/web_server/` | HTTP API and embedded mobile settings page |
 | `components/ui/` | Screen state machine, debounce, power/QR lifecycle |
 

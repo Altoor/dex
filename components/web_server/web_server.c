@@ -177,6 +177,8 @@ static esp_err_t status_get(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "sta_connected", status.sta_connected);
     cJSON_AddBoolToObject(root, "ap_active", status.ap_active);
     cJSON_AddBoolToObject(root, "has_credentials", status.has_credentials);
+    cJSON_AddBoolToObject(root, "connecting", status.connecting);
+    cJSON_AddNumberToObject(root, "saved_count", status.saved_count);
     cJSON_AddStringToObject(root, "ssid", status.ssid);
     cJSON_AddStringToObject(root, "ip", status.ip);
     cJSON_AddStringToObject(root, "ap_ssid", status.ap_ssid);
@@ -268,6 +270,40 @@ static esp_err_t scan_get(httpd_req_t *req)
     err = send_json(req, root);
     cJSON_Delete(root);
     wifi_manager_free_scan(records);
+    return err;
+}
+
+static esp_err_t networks_get(httpd_req_t *req)
+{
+    wifi_saved_network_t saved[WIFI_MANAGER_MAX_NETWORKS];
+    size_t total = wifi_manager_get_saved_networks(saved, WIFI_MANAGER_MAX_NETWORKS);
+    size_t count = total < WIFI_MANAGER_MAX_NETWORKS ? total
+                                                     : WIFI_MANAGER_MAX_NETWORKS;
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *networks = cJSON_CreateArray();
+    if (root == NULL || networks == NULL) {
+        cJSON_Delete(root);
+        cJSON_Delete(networks);
+        return ESP_ERR_NO_MEM;
+    }
+
+    cJSON_AddNumberToObject(root, "count", total);
+    cJSON_AddItemToObject(root, "networks", networks);
+
+    for (size_t i = 0; i < count; i++) {
+        cJSON *item = cJSON_CreateObject();
+        if (item == NULL) {
+            break;
+        }
+        cJSON_AddStringToObject(item, "ssid", saved[i].ssid);
+        cJSON_AddBoolToObject(item, "active", saved[i].active);
+        cJSON_AddBoolToObject(item, "connecting", saved[i].connecting);
+        cJSON_AddItemToArray(networks, item);
+    }
+
+    esp_err_t err = send_json(req, root);
+    cJSON_Delete(root);
     return err;
 }
 
@@ -514,6 +550,10 @@ static esp_err_t wifi_post(httpd_req_t *req)
                                         password ? password->valuestring : "");
     cJSON_Delete(root);
 
+    if (err == ESP_ERR_INVALID_STATE) {
+        return send_error(req, "409 Conflict",
+                          "all saved network slots are full; remove one first");
+    }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "save credentials failed: %s", esp_err_to_name(err));
         return send_error(req, "500 Internal Server Error", "could not save credentials");
@@ -526,8 +566,46 @@ static esp_err_t wifi_post(httpd_req_t *req)
     cJSON_AddBoolToObject(response, "ok", true);
     err = send_json(req, response);
     cJSON_Delete(response);
+    return err;
+}
 
-    schedule_reboot();
+static esp_err_t wifi_remove_post(httpd_req_t *req)
+{
+    if (!request_is_json(req)) {
+        return send_error(req, "415 Unsupported Media Type",
+                          "Content-Type must be application/json");
+    }
+
+    cJSON *root = NULL;
+    esp_err_t err = read_json_body(req, &root);
+    if (err != ESP_OK) {
+        return send_error(req, "400 Bad Request", "invalid JSON body");
+    }
+
+    cJSON *ssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+    if (!cJSON_IsString(ssid) || ssid->valuestring[0] == '\0') {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "ssid is required");
+    }
+
+    err = wifi_manager_remove_network(ssid->valuestring);
+    cJSON_Delete(root);
+
+    if (err == ESP_ERR_NOT_FOUND) {
+        return send_error(req, "404 Not Found", "network is not saved");
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "remove network failed: %s", esp_err_to_name(err));
+        return send_error(req, "500 Internal Server Error", "could not remove network");
+    }
+
+    cJSON *response = cJSON_CreateObject();
+    if (response == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_AddBoolToObject(response, "ok", true);
+    err = send_json(req, response);
+    cJSON_Delete(response);
     return err;
 }
 
@@ -552,7 +630,7 @@ static esp_err_t reset_post(httpd_req_t *req)
 
     esp_err_t err = wifi_manager_forget_credentials();
     if (err != ESP_OK) {
-        return send_error(req, "500 Internal Server Error", "could not forget network");
+        return send_error(req, "500 Internal Server Error", "could not forget networks");
     }
 
     cJSON *response = cJSON_CreateObject();
@@ -603,7 +681,7 @@ esp_err_t web_server_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
-    config.max_uri_handlers = 14;
+    config.max_uri_handlers = 16;
     config.lru_purge_enable = true;
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.max_open_sockets = 4;
@@ -642,6 +720,16 @@ esp_err_t web_server_start(void)
         .method = HTTP_POST,
         .handler = wifi_post,
     };
+    const httpd_uri_t networks = {
+        .uri = "/api/networks",
+        .method = HTTP_GET,
+        .handler = networks_get,
+    };
+    const httpd_uri_t wifi_remove = {
+        .uri = "/api/wifi/remove",
+        .method = HTTP_POST,
+        .handler = wifi_remove_post,
+    };
     const httpd_uri_t reset = {
         .uri = "/api/reset",
         .method = HTTP_POST,
@@ -659,6 +747,8 @@ esp_err_t web_server_start(void)
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &settings_save), TAG, "settings save handler");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &scan), TAG, "scan handler");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &wifi), TAG, "wifi handler");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &networks), TAG, "networks handler");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &wifi_remove), TAG, "wifi remove handler");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &reset), TAG, "reset handler");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_server, &captive), TAG, "captive handler");
 

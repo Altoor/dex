@@ -23,9 +23,13 @@ static const char *TAG = "net";
 #define HTTP_TIMEOUT_MS   15000
 #define BODY_BUF_SIZE     8192
 #define MAX_OUTSTANDING   8
-#define POLL_INTERVAL_MS  (2 * 60 * 1000)
+
+/* Background work is intentionally slow to save battery. Actions such as a
+ * button press, a finished recording, or a fresh Wi-Fi connection still kick
+ * the worker immediately. */
+#define POLL_INTERVAL_MS  (5 * 60 * 1000)
 #define FORCE_POLL_MIN_MS 3000
-#define POLL_TIMER_US     (2LL * 60 * 1000 * 1000)
+#define POLL_TIMER_US     (5LL * 60 * 1000 * 1000)
 #define MULTIPART_BOUNDARY "dexboundary7MA4YWxkTrZu0gW"
 
 typedef enum {
@@ -38,6 +42,8 @@ typedef struct {
     msg_kind_t kind;
     bool force_poll;
     bool done;
+    /* Timer-driven refresh: only wake the UI if a displayed value changed. */
+    bool periodic;
     char todo_id[NET_TODO_ID_MAX];
 } net_msg_t;
 
@@ -46,6 +52,13 @@ typedef struct {
     char id[APP_CONFIG_ID_MAX];
     int64_t last_poll_ms;
 } outstanding_t;
+
+typedef struct {
+    net_todo_t todo;
+    char message[NET_STATUS_MAX];
+    char error[NET_ERROR_MAX];
+    uint32_t outstanding;
+} net_snapshot_t;
 
 static QueueHandle_t s_queue;
 static SemaphoreHandle_t s_lock;
@@ -58,6 +71,7 @@ static net_todo_t s_todo;
 static char s_message[NET_STATUS_MAX];
 static char s_error[NET_ERROR_MAX];
 static int64_t s_last_poll_ms;
+static int64_t s_last_fetch_ms;
 static outstanding_t s_slots[MAX_OUTSTANDING];
 static char *s_body;
 
@@ -65,6 +79,24 @@ static void notify(void)
 {
     if (s_event_cb) {
         s_event_cb();
+    }
+}
+
+/* Values the UI can render from this component. Used to suppress redraws for
+ * periodic refreshes that returned exactly the same state. */
+static void take_snapshot(net_snapshot_t *snapshot)
+{
+    memset(snapshot, 0, sizeof(*snapshot));
+
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+    snapshot->todo = s_todo;
+    snprintf(snapshot->message, sizeof(snapshot->message), "%s", s_message);
+    snprintf(snapshot->error, sizeof(snapshot->error), "%s", s_error);
+    snapshot->outstanding = s_outstanding;
+    if (s_lock) {
+        xSemaphoreGive(s_lock);
     }
 }
 
@@ -591,10 +623,10 @@ static void drain_queue(const app_config_t *cfg)
 
 /* ----------------------------------------------------------------- todo -- */
 
-static void fetch_todo(const app_config_t *cfg)
+static bool fetch_todo(const app_config_t *cfg)
 {
     if (!app_config_todo_ready(cfg)) {
-        return;
+        return false;
     }
 
     char url[512];
@@ -603,7 +635,7 @@ static void fetch_todo(const app_config_t *cfg)
             "%s/api/v1/todos?done=false&limit=1&includeArchived=false",
             cfg->server_url)) {
         ESP_LOGW(TAG, "todo URL too long");
-        return;
+        return false;
     }
 
     char auth[APP_CONFIG_KEY_MAX + 8];
@@ -614,12 +646,12 @@ static void fetch_todo(const app_config_t *cfg)
     if (err != ESP_OK || status != 200) {
         ESP_LOGW(TAG, "todo fetch failed (%s, HTTP %d)", esp_err_to_name(err),
                  status);
-        return;
+        return false;
     }
 
     cJSON *root = cJSON_Parse(s_body);
     if (root == NULL) {
-        return;
+        return false;
     }
 
     cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
@@ -667,6 +699,7 @@ static void fetch_todo(const app_config_t *cfg)
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
+    return true;
 }
 
 static void patch_todo(const char *id, bool done)
@@ -743,10 +776,16 @@ static void run_refresh(bool force_poll, bool fetch)
         return;
     }
 
+    int64_t now = esp_timer_get_time() / 1000;
+    bool fetch_due = force_poll || s_last_fetch_ms == 0 ||
+                     now - s_last_fetch_ms >= POLL_INTERVAL_MS;
+
     drain_queue(&cfg);
     poll_outstanding(&cfg, force_poll);
-    if (fetch) {
-        fetch_todo(&cfg);
+    if (fetch && fetch_due) {
+        if (fetch_todo(&cfg)) {
+            s_last_fetch_ms = now;
+        }
     }
 
     if (s_error[0] != '\0') {
@@ -768,6 +807,11 @@ static void worker_task(void *arg)
             continue;
         }
 
+        net_snapshot_t before;
+        if (msg.periodic) {
+            take_snapshot(&before);
+        }
+
         s_inflight = true;
 
         if (msg.kind == MSG_PATCH) {
@@ -781,7 +825,17 @@ static void worker_task(void *arg)
         }
 
         s_inflight = false;
-        notify();
+
+        if (!msg.periodic) {
+            notify();
+        } else {
+            net_snapshot_t after;
+            take_snapshot(&after);
+            if (memcmp(&before, &after, sizeof(before)) != 0) {
+                /* The periodic check actually changed something visible. */
+                notify();
+            }
+        }
     }
 }
 
@@ -794,6 +848,7 @@ static void poll_timer_cb(void *arg)
     net_msg_t msg = {
         .kind = MSG_REFRESH,
         .force_poll = false,
+        .periodic = true,
     };
     xQueueSend(s_queue, &msg, 0);
 }

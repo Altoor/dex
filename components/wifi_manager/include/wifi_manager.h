@@ -7,15 +7,26 @@
 #include "esp_err.h"
 #include "esp_wifi_types.h"
 
+#define WIFI_MANAGER_MAX_NETWORKS 8
+#define WIFI_MANAGER_SSID_MAX     33
+
 typedef struct {
     bool sta_connected;
     bool ap_active;
-    bool has_credentials;
-    char ssid[33];
+    bool has_credentials; /* at least one saved network */
+    bool connecting;      /* an association attempt is in progress */
+    uint8_t saved_count;
+    char ssid[WIFI_MANAGER_SSID_MAX]; /* connected/connecting, or the only saved */
     char ip[16];
-    char ap_ssid[33];
+    char ap_ssid[WIFI_MANAGER_SSID_MAX];
     char ap_ip[16];
 } wifi_status_t;
+
+typedef struct {
+    char ssid[WIFI_MANAGER_SSID_MAX];
+    bool active;     /* currently connected */
+    bool connecting; /* currently being tried */
+} wifi_saved_network_t;
 
 typedef void (*wifi_event_cb_t)(void);
 
@@ -32,8 +43,8 @@ esp_err_t wifi_manager_enable_ap(void);
 
 /*
  * Tear down the SoftAP and captive DNS (called when the QR/settings screen
- * closes). With credentials the station stays up; without credentials Wi-Fi is
- * stopped completely to save power.
+ * closes). With saved networks the station stays up; without any network
+ * Wi-Fi is stopped completely to save power.
  */
 esp_err_t wifi_manager_disable_ap(void);
 
@@ -44,8 +55,22 @@ esp_err_t wifi_manager_disable_ap(void);
 esp_err_t wifi_manager_scan(wifi_ap_record_t **records, uint16_t *count);
 void wifi_manager_free_scan(wifi_ap_record_t *records);
 
-/* Persist credentials to NVS. The caller is responsible for rebooting. */
+/*
+ * Add or update a saved network (up to WIFI_MANAGER_MAX_NETWORKS) and ask the
+ * connection manager to try it. No reboot is required.
+ */
 esp_err_t wifi_manager_save_credentials(const char *ssid, const char *password);
+
+/* Remove one saved network. Returns ESP_ERR_NOT_FOUND if it was not saved. */
+esp_err_t wifi_manager_remove_network(const char *ssid);
+
+/*
+ * Copies up to max saved networks into out and returns the total number saved.
+ * active/connecting describe the current association attempt.
+ */
+size_t wifi_manager_get_saved_networks(wifi_saved_network_t *out, size_t max);
+
+/* Forget every saved network (used by the full reset flow). */
 esp_err_t wifi_manager_forget_credentials(void);
 
 /* Erase the whole NVS partition (all device settings). Reboot afterwards. */

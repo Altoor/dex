@@ -1,202 +1,175 @@
-# dex — feature plan (v3)
+# dex — feature plan (v4): multiple saved Wi-Fi networks
 
-This plan replaces the previous milestone document. It covers three requests:
-
-1. **Device menu** opened by holding the top (BOOT) button for 4 seconds, with a
-   confirmation flow for deleting recordings, and a structure that makes adding
-   options cheap.
-2. **Security and SOLID audit** of the repository, plus fixes for the cheap,
-   low-risk findings. The full report lives in [AUDIT.md](AUDIT.md).
-3. **Tailscale server endpoints**: verify that a tailnet address already works,
-   close the real gap (HTTPS certificate validation needs a correct clock), and
-   document the supported forms.
+This plan covers one request: remember more than one Wi-Fi network and connect
+automatically to whichever saved network is available. It builds on the
+completed v3 work (BOOT-hold menu, clear-recordings, Tailscale/SNTP support, and
+the security/SOLID audit) and leaves that behaviour intact.
 
 Status legend: `[ ]` not started, `[~]` in progress, `[x]` done.
 
 ## 1. Goals
 
-- Holding **BOOT** for 4 s opens a menu. Short **BOOT** taps move to the next
-  option. **PWR** performs the selected option.
-- First option: **Clear recordings** — deletes every queued recording from RAM
-  and every `rec-*.wav`/`.part` file under `/sdcard/dex`, with an explicit
-  “are you sure” step.
-- Last option: **Back to home** (return to the main menu/home screen).
-- Adding a new option must be a table entry plus an action function, not another
-  pile of `if` statements in the input handler.
-- The menu must not break existing gestures: BOOT tap still records, PWR
-  single/double/long and the 15 s factory-reset combo keep working.
-- A Tailscale MagicDNS name (`https://host.tailnet.ts.net`) or tailnet IP
-  (`http://100.x.y.z:port`) must work in the existing server URL field.
-- The audit must identify concrete issues, rank them, and record what was fixed
-  versus what remains accepted/backlog.
+- Save several SSID/password pairs (for example home, work, and a phone
+  hotspot) and keep them across reboots.
+- On boot and after a disconnect, join the saved network that is currently
+  available, preferring the strongest signal.
+- Keep working with hidden networks and with the existing single-network NVS
+  data from older firmware.
+- Add and remove networks from the settings page without rebooting; the device
+  starts using a newly saved network in the background.
+- Leave the provisioning SoftAP, captive DNS, settings server, SNTP, queue,
+  menu, and reset behaviour unchanged except where the new feature requires it.
 
 ## 2. Current state and constraints
 
-- Firmware targets ESP-IDF 5.5.x / ESP32-S3. The build in this environment can
-  be compiled, but hardware behaviour (e-paper, SD, buttons, codec) cannot be
-  exercised here.
-- The server URL is already free-form (`http://` or `https://`), all HTTP
-  clients attach `esp_crt_bundle`, and the certificate bundle is enabled.
-- SNTP is compiled in (`CONFIG_LWIP_SNTP_*`) but nothing starts it. HTTPS
-  certificate validation therefore fails until the clock is valid — the main
-  reason a `https://…ts.net` endpoint would not work out of the box.
-- The recorder owns a linked queue of SD-backed or RAM-backed WAV items. The
-  network worker takes the head item and uploads it outside any queue lock, so
-  a naive “delete everything” would race with an in-flight upload.
-- The settings HTTP server is intentionally only up while the QR/settings screen
-  is visible. It has no authentication; that is a documented risk in the audit.
+- The firmware targets ESP-IDF 5.5.x / ESP32-S3. Behaviour is verified by
+  compilation and code review; hardware (radio, e-paper, SD, buttons) is not
+  available in this environment.
+- Wi-Fi was single-network: `wifi_ssid` / `wifi_pass` in NVS, one retry timer,
+  and a reboot after saving credentials.
+- The settings HTTP server only runs while the QR/settings screen is open. The
+  provisioning AP is open and unauthenticated — a documented audit risk that is
+  not changed by this feature.
+- `net_client` only consumes `wifi_manager_sta_connected()`, so it does not need
+  to know about the network list.
+- Up to eight networks keeps the NVS footprint and the settings page small.
 
-## 3. Feature A — device menu
+## 3. Design
 
-### 3.1 Input map after this change
+### 3.1 Storage and migration
 
-| Context | BOOT short | BOOT hold 4 s | PWR short | PWR double | PWR hold 3 s |
-| --- | --- | --- | --- | --- | --- |
-| Home | start/stop recording | open menu | sync/cancel recording | settings | power off |
-| Menu list | next option | close menu | run option / enter confirm | ignored | power off |
-| Menu confirm | cancel | cancel | confirm action | ignored | power off |
-| Settings | — | — | close | close | power off |
+- Keep the existing NVS namespace `dex`.
+- New keys:
+  - `wifi_count` — number of saved networks (`0..8`).
+  - `wifi_s0` … `wifi_s7` — SSIDs.
+  - `wifi_p0` … `wifi_p7` — passwords.
+- On load, read `wifi_count` and the indexed keys. If no indexed network is
+  present but the legacy `wifi_ssid` / `wifi_pass` keys exist, copy them to slot
+  0, persist the new layout, and erase the legacy keys.
+- Saving an existing SSID updates its password in place (preserving order);
+  a new SSID is appended. When all eight slots are full the API returns a
+  conflict instead of silently evicting a network.
+- Removing a network shifts the remaining entries down and persists the new
+  count. The in-memory list is rolled back if the NVS commit fails.
 
-The 15 s BOOT+PWR factory-reset combo wins over everything and is unchanged.
+### 3.2 Connection manager
 
-### 3.2 Extensible menu model
+A dedicated `wifi_connect` task replaces the old single-network retry timer.
 
-`components/ui/ui.c` gets a small table:
+- Wake it with a binary semaphore (“kick”) after boot, save, remove, AP stop,
+  or an unexpected disconnect. A 60 s timeout also provides a slow retry poll
+  so a router that returns is eventually found.
+- Each round, if the station is not connected:
+  1. Scan for visible APs (serialised with the settings-page scan by a mutex).
+  2. Match scan results against the saved SSIDs and keep the best RSSI per
+     saved network.
+  3. Try visible saved networks strongest-first; then try networks that were
+     not seen in their saved order, so hidden SSIDs still work.
+  4. Configure the station, call `esp_wifi_connect()`, and wait up to 15 s for
+     `IP_EVENT_STA_GOT_IP` or `WIFI_EVENT_STA_DISCONNECTED`.
+  5. On failure, drain the disconnect event before the next candidate so a late
+     event cannot be mistaken for the next network’s failure.
+- The event handler updates connected/connecting state, copies the IP and SSID,
+  and sets event-group bits. It never scans or blocks on a long operation.
+- A status mutex protects the network list, current/connecting SSID, IP, and
+  connection flags. Scans are never performed while holding that mutex.
 
-```c
-typedef struct {
-    const char *label;          /* main row text                       */
-    const char *hint;           /* secondary row text                  */
-    menu_kind_t kind;           /* ACTION or BACK                      */
-    bool confirm;               /* require a second PWR press          */
-    const char *confirm_title;  /* shown in the confirmation screen    */
-    const char *confirm_hint;
-    esp_err_t (*action)(char *message, size_t message_len);
-} menu_item_t;
-```
+### 3.3 APIs and settings page
 
-- A new option is one table row + one action function. The navigation and
-  confirmation code is generic.
-- The list scrolls a three-row window, so the table can grow past the screen.
-- The action writes a short result string (`cleared 3 recordings`) which is
-  rendered under the list until the next interaction.
+- `wifi_manager_get_status()` now reports `connecting` and `saved_count`.
+- New APIs:
+  - `wifi_manager_remove_network(ssid)`.
+  - `wifi_manager_get_saved_networks(out, max)` (copies the list and reports
+    which entry is connected or being tried).
+- HTTP:
+  - `GET /api/networks` — saved-network list.
+  - `POST /api/wifi/remove` — remove one network (JSON body).
+  - `POST /api/wifi` — add/update a network and **do not reboot**.
+  - `POST /api/reset` — still forgets every network and reboots.
+- `/api/status` includes `saved_count` and `connecting`.
+- The settings page lists saved networks with `CONNECTED` / `TRYING` chips and
+  a `Remove` button, explains strongest-signal selection, shows multi-network
+  wording in the status banner, and reports newly saved networks as “connect
+  when in range” instead of “restarting”.
 
-### 3.3 Clear-recordings semantics
+### 3.4 AP and power behaviour
 
-New public recorder API:
+- Opening settings still starts `WIFI_MODE_APSTA` plus captive DNS; closing it
+  returns to `WIFI_MODE_STA` when at least one network is saved.
+- With no saved networks, closing settings still stops Wi-Fi completely to save
+  power. Wi-Fi also stays idle at boot until setup when nothing is saved.
+- Factory reset and `/api/reset` still erase/forget everything and reboot.
 
-```c
-esp_err_t recorder_clear_all(uint32_t *removed);
-```
+## 4. Tasks
 
-- Refuses while a capture session is active (`ESP_ERR_INVALID_STATE`).
-- Detaches the whole queue, deletes RAM buffers and SD files.
-- Deletes leftover `rec-*.wav` and `rec-*.part` files that were not in the queue
-  (for example more than the 64 items recovered at boot).
-- Uses per-item reference counts so an item currently being uploaded is not
-  freed or unlinked underneath the network worker. Its file is removed by the
-  uploader’s normal `recorder_item_sent()` path when the request finishes.
-- The UI shows a confirmation screen first: “Clear all recordings?”, with
-  `PWR: yes` and `BOOT: no`.
+- [x] Add `WIFI_MANAGER_MAX_NETWORKS`, saved-network status fields, and the
+      saved-network API types.
+- [x] Load/persist the indexed NVS layout and migrate `wifi_ssid`/`wifi_pass`.
+- [x] Replace the retry timer with a connection-manager task, kick semaphore,
+      connection result event group, status mutex, and scan mutex.
+- [x] Select the strongest visible saved network, then fall back to saved order
+      for hidden/unseen networks.
+- [x] Handle GOT_IP/disconnect events without blocking the Wi-Fi event task.
+- [x] Add `wifi_manager_save_credentials()` update-in-place semantics and the
+      eight-network limit.
+- [x] Add `wifi_manager_remove_network()` with in-memory rollback on NVS error.
+- [x] Add `wifi_manager_get_saved_networks()`.
+- [x] Keep `wifi_manager_forget_credentials()` as “forget all networks”.
+- [x] Preserve AP enable/disable, captive DNS, settings URL, factory reset, and
+      no-network power saving.
+- [x] Add `GET /api/networks` and `POST /api/wifi/remove`.
+- [x] Add `saved_count` / `connecting` to `/api/status`.
+- [x] Remove the reboot from `POST /api/wifi`; keep it on `/api/reset`.
+- [x] Build the saved-network list, remove buttons, and multi-network status
+      wording in the settings page.
+- [x] Update the README for multiple networks and the no-reboot save flow.
+- [x] Rebuild for `esp32s3` and review locking/event races.
 
-### 3.4 Tasks
+## 5. Validation
 
-- [x] Add `BOARD_EVENT_BOOT_LONG` and 4 s detection in `components/board`.
-- [x] Suppress the short BOOT click after a long hold and keep the factory-reset
-      combo dominant.
-- [x] Add `recorder_clear_all()` with item reference counting and orphan-file
-      cleanup.
-- [x] Make `recorder_get_status()` read the queue count under the queue lock.
-- [x] Add `SCREEN_MENU`, the `menu_item_t` table, list/confirm rendering, and
-      BOOT/PWR routing in `components/ui`.
-- [x] Add the Clear recordings option with confirmation, plus the final
-      Back to home option.
-- [x] Update the home-screen footer to advertise “hold BOOT: menu”.
-- [x] Update README input documentation.
+- [x] `idf.py build` succeeds (`dex.bin` 0x134e70 bytes, 59% partition free).
+- [x] Code review: legacy migration path, full-slot handling, remove-current
+      network, save-while-connected, AP start/stop, and no-network power-off.
+- [x] Code review: cannot deadlock by scanning while holding the status mutex;
+      the Wi-Fi event task only takes the mutex for short state updates.
+- [x] Code review: a late disconnect event is drained before the next
+      association attempt.
+- Hardware-only checks (not available here): real RSSI-based selection, hidden
+  SSID fallback, SoftAP stability during a background scan, and NVS migration
+  from a device running the previous firmware.
 
-## 4. Feature B — Tailscale server endpoint
+## 6. Power tuning follow-up
 
-### 4.1 What already works
+The first multi-network build still woke the radio and server too often for a
+battery-powered device. Background work now follows one rule: **no more often
+than every five minutes, or immediately when the user interacts with the
+device.**
 
-- `server_url` is not hard-coded and accepts any absolute `http://` or
-  `https://` URL (up to 159 characters).
-- All GET/POST/PATCH clients attach the full Espressif certificate bundle.
-- A tailnet `100.x.y.z` address over plain HTTP works today (the link is already
-  encrypted by WireGuard).
-- A MagicDNS `https://host.tailnet.ts.net` URL should work through the normal
-  DHCP/DNS path, provided the clock is correct for certificate validation.
-
-### 4.2 The real gap
-
-ESP32 has no battery-backed RTC. On boot the clock is near 1970, so mbedTLS
-rejects a valid Tailscale/Let’s Encrypt certificate. Start SNTP once the station
-gets an IP.
-
-### 4.3 Tasks
-
-- [x] Add a small `time_sync` component that starts SNTP on `GOT_IP`
-      (`pool.ntp.org`, non-blocking, idempotent).
-- [x] Wire it into the Wi-Fi connect path in `main/app_main.c`.
-- [x] Add a short explanation and example to the settings page and README:
-      MagicDNS HTTPS, tailnet IP HTTP, and the note that HTTPS needs time sync.
-- [x] Keep URL validation strict enough to reject control characters while still
-      accepting ports, paths, DNS names and IPv4 addresses.
-
-## 5. Feature C — security and SOLID audit
-
-### 5.1 Deliverables
-
-- [x] Write `AUDIT.md`: scope, threat model, findings with severity,
-      file/function references, and remediation status.
-- [x] Separate “fixed now” from “accepted risk” and “backlog”.
-
-### 5.2 Cheap hardening implemented with this change
-
-- [x] Start SNTP so HTTPS certificate validation actually works (also security).
-- [x] Reject control characters/whitespace in `server_url`, and restrict the
-      dynamic slug to URL-safe characters (prevents path injection and malformed
-      requests from the settings API).
-- [x] Require `Content-Type: application/json` on state-changing HTTP endpoints
-      (blocks simple cross-site form POSTs / CSRF).
-- [x] Send `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and a
-      restrictive CSP on the settings page.
-- [x] Drop oversized/corrupt SD recordings instead of retrying them forever.
-- [x] Prefer checking truncation on URL/auth buffers built with `snprintf`.
-
-### 5.3 Known issues reported but not fully fixed
-
-These are documented in `AUDIT.md` with rationale:
-
-- The on-demand settings server has no authentication, and the provisioning AP
-  is open. Anyone in range while the QR screen is open can change Wi-Fi/server
-  settings or trigger a reset. Recommended next step: per-boot setup token in
-  the QR URL plus a WPA2 AP, or restrict the server to AP clients.
-- Wi-Fi passwords and API keys are stored unencrypted in NVS. Recommended:
-  NVS encryption with an eFuse/key partition.
-- Plain `http://` to a non-tailnet LAN host sends bearer keys and audio in clear.
-  Recommended: HTTPS or a tailnet address.
-- No request rate limiting. The page/server only run on demand and bodies are
-  capped at 4 KB, which limits the blast radius.
-
-## 6. Validation
-
-- [x] `idf.py build` for `esp32s3` succeeds with no new warnings.
-- [x] Review the menu state machine for all transitions (home → menu → confirm →
-      action → menu → home; long BOOT exits; PWR long still powers off).
-- [x] Review the clear-recordings race with an in-flight upload.
-- [x] Verify the settings page still loads and saves with the new validations
-      (code review; browser/hardware check still advisable).
-- [x] Update the README.
-- Hardware-only checks (not available here): real 4 s hold timing, SD deletion,
-  first-boot SNTP, and an actual Tailscale HTTPS request.
+- [x] Slow saved-network reconnects from 60 s to 5 min. A disconnect, save,
+      removal, or AP stop still kicks an immediate attempt.
+- [x] Slow the `net_client` background timer and per-slot status polling from
+      2 min to 5 min.
+- [x] Rate-limit the background todo fetch too, so a timer tick shortly after a
+      user-triggered refresh does not cause a duplicate GET.
+- [x] Keep button presses, finished recordings, Wi-Fi connects, todo updates,
+      and settings-page saves/removes as immediate forced refreshes.
+- [x] Slow the settings-page status polling from 10 s to 5 min, and refresh
+      immediately when the tab becomes visible or regains focus.
+- [x] Do not wake the UI for a periodic network refresh that returned the same
+      visible state; the e-paper only updates when the framebuffer changes.
+- [x] Document the power/background behaviour in the README.
+- [x] Rebuild for `esp32s3`.
 
 ## 7. Risks / out of scope
 
-- Long-hold timing shares the 15 ms button poll; 4 s is approximate but stable.
-- Deleting a recording that the server has already accepted but not yet finished
-  processing does not cancel the server-side request; only local audio is
-  removed. This matches the existing “delete after 202” policy.
-- Tailscale itself is not embedded; the device only needs a reachable hostname
-  or IP, which the existing network stack already provides.
-- Out of scope: OTA, menu options beyond clear-recordings, WPA2 provisioning AP,
-  NVS encryption, and a full HTTP auth redesign.
+- Scanning while the SoftAP is active can briefly disturb AP clients. The
+  connection task delays a kicked scan by 300 ms so an HTTP response can be
+  sent first; a client that polls immediately may still see one failed request.
+- A newly saved network is not forced over an existing good connection. The
+  device stays on the current network and uses the new list on the next
+  reconnect, avoiding unnecessary drops.
+- Passwords remain unencrypted in NVS, the provisioning AP remains open, and
+  the settings server remains unauthenticated. These stay in the audit backlog;
+  this change does not make them worse beyond storing a few more SSIDs.
+- Out of scope: WPA2 provisioning AP, setup tokens, NVS encryption, per-network
+  static IP/DNS settings, and network priority reordering beyond saved order.

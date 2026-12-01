@@ -76,6 +76,7 @@
     .net:hover, .net:focus-visible { border-color: #b9b4a6; background: #f5f3ec; }
     .net .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .net .meta { flex: 0 0 auto; display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); }
+    .net .remove { padding: 4px 8px; font-size: 11px; }
     .chip { border: 1px solid var(--line); border-radius: 999px; padding: 2px 7px; font-size: 10px; letter-spacing: .04em; }
     label { display: block; margin: 0 0 12px; font-size: 13px; font-weight: 600; color: #3d3b35; }
     input {
@@ -185,6 +186,15 @@
 
   <section>
     <div class="row">
+      <h2>Saved networks</h2>
+      <button id="refreshSaved" class="ghost" type="button">Refresh</button>
+    </div>
+    <div id="savedNetworks" class="networks"><div class="muted">Loading…</div></div>
+    <p class="hint">The device joins whichever saved network is available, preferring the strongest signal. Save several (home, work, phone hotspot) and it will use the one in range. Removing the current network drops the connection.</p>
+  </section>
+
+  <section>
+    <div class="row">
       <h2>Nearby networks</h2>
       <button id="rescan" class="ghost" type="button">Scan again</button>
     </div>
@@ -203,13 +213,13 @@
         <button id="reveal" type="button">Show</button>
       </span>
     </label>
-    <button id="connect" class="primary" type="submit">Connect</button>
+    <button id="connect" class="primary" type="submit">Save network</button>
     <p id="message" class="message" role="status" aria-live="polite"></p>
   </form>
 
   <section>
-    <button id="forget" class="danger" type="button">Forget saved network</button>
-    <p class="hint">The device will reboot into setup mode if you forget the network.</p>
+    <button id="forget" class="danger" type="button">Forget all saved networks</button>
+    <p class="hint">Removes every saved Wi-Fi network and reboots into setup mode. Use the Remove buttons above to drop a single network.</p>
   </section>
 
   <footer>dex firmware · <span id="version">—</span></footer>
@@ -221,6 +231,7 @@
   const banner = $('banner');
   const current = $('current');
   const networks = $('networks');
+  const savedNetworks = $('savedNetworks');
   const form = $('form');
   const ssidInput = $('ssid');
   const passInput = $('password');
@@ -278,19 +289,29 @@
   const renderStatus = (status) => {
     $('version').textContent = status.version || 'dev';
 
+    const savedCount = Number(status.saved_count || 0);
+    const savedLabel = `${savedCount} saved network${savedCount === 1 ? '' : 's'}`;
+    const trying = status.connecting && status.ssid
+      ? `Trying <strong>${esc(status.ssid)}</strong>…`
+      : '';
+
     if (status.sta_connected) {
       banner.className = 'banner ok';
       banner.textContent = `Connected to ${status.ssid}. This device is online.`;
       current.innerHTML = `<strong>${esc(status.ssid)}</strong><br><span class="mono muted">${esc(status.ip)}</span>`;
     } else if (status.ap_active) {
       banner.className = 'banner warn';
-      banner.innerHTML = `Setup mode. Join the open Wi-Fi network <strong>${esc(status.ap_ssid)}</strong>, then use this page to pick your home network.`;
+      banner.innerHTML = `Setup mode. Join the open Wi-Fi network <strong>${esc(status.ap_ssid)}</strong>, then use this page to add a network.`;
       current.innerHTML = status.has_credentials
-        ? `Saved network <strong>${esc(status.ssid)}</strong> is not connected.<br><span class="mono muted">${esc(status.ap_ip)}</span>`
+        ? `${trying ? trying + '<br>' : ''}${esc(savedLabel)}; none connected yet.<br><span class="mono muted">${esc(status.ap_ip)}</span>`
         : `No Wi-Fi configured yet.<br><span class="mono muted">${esc(status.ap_ip)}</span>`;
+    } else if (status.connecting) {
+      banner.className = 'banner warn';
+      banner.innerHTML = `Connecting to <strong>${esc(status.ssid)}</strong>…`;
+      current.innerHTML = `${esc(savedLabel)}<br><span class="mono muted">no connection yet</span>`;
     } else if (status.has_credentials) {
       banner.className = 'banner warn';
-      banner.textContent = `Saved network ${status.ssid} is not connected. Double-click PWR on the device to open setup.`;
+      banner.textContent = `${savedLabel} saved, but none is reachable. Double-click PWR on the device to open setup.`;
       current.textContent = 'Disconnected';
     } else {
       banner.className = 'banner warn';
@@ -342,6 +363,7 @@
     if (busy) return;
     try {
       renderStatus(await api('/api/status'));
+      await loadSaved();
     } catch (err) {
       banner.className = 'banner warn';
       banner.textContent = 'Device not reachable. Check that you are still on the dex setup network.';
@@ -432,6 +454,58 @@
     }
   };
 
+  const loadSaved = async () => {
+    try {
+      const data = await api('/api/networks');
+      renderSaved(data.networks || []);
+    } catch (err) {
+      savedNetworks.innerHTML = `<div class="muted">Could not load saved networks: ${esc(err.message)}</div>`;
+    }
+  };
+
+  const removeSaved = async (ssid, button) => {
+    if (busy) return;
+    if (!confirm(`Remove saved network "${ssid}"?`)) return;
+
+    busy = true;
+    if (button) button.disabled = true;
+    try {
+      await api('/api/wifi/remove', {
+        method: 'POST',
+        body: JSON.stringify({ ssid }),
+      });
+      await loadSaved();
+      setMessage(`Removed ${ssid}.`, 'good');
+    } catch (err) {
+      setMessage('Could not remove network: ' + err.message, 'bad');
+    } finally {
+      busy = false;
+      if (button) button.disabled = false;
+    }
+    await refreshStatus();
+  };
+
+  const renderSaved = (list) => {
+    if (!list.length) {
+      savedNetworks.innerHTML = '<div class="muted">No networks saved yet.</div>';
+      return;
+    }
+
+    savedNetworks.innerHTML = list.map((n) => `
+      <div class="net">
+        <span class="name">${esc(n.ssid)}</span>
+        <span class="meta">
+          ${n.active ? '<span class="chip">CONNECTED</span>' : n.connecting ? '<span class="chip">TRYING</span>' : '<span class="chip">SAVED</span>'}
+          <button class="ghost remove" type="button" data-ssid="${esc(n.ssid)}">Remove</button>
+        </span>
+      </div>
+    `).join('');
+
+    savedNetworks.querySelectorAll('.remove').forEach((btn) => {
+      btn.addEventListener('click', () => removeSaved(btn.dataset.ssid, btn));
+    });
+  };
+
   $('reveal').addEventListener('click', () => {
     const show = passInput.type === 'password';
     passInput.type = show ? 'text' : 'password';
@@ -483,34 +557,38 @@
     busy = true;
     connectBtn.disabled = true;
     connectBtn.textContent = 'Saving…';
-    setMessage('Saving credentials…');
+    setMessage('Saving network…');
 
     try {
       await api('/api/wifi', {
         method: 'POST',
         body: JSON.stringify({ ssid, password }),
       });
-      setMessage('Saved. The device is restarting and will join your network.', 'good');
+      setMessage('Saved. The device will join this network when it is in range.', 'good');
       banner.className = 'banner ok';
-      banner.textContent = 'Credentials saved. You can close this page.';
+      banner.textContent = `Saved ${ssid}.`;
+      ssidInput.value = '';
+      passInput.value = '';
       connectBtn.textContent = 'Saved';
     } catch (err) {
+      setMessage('Could not save: ' + err.message, 'bad');
+    } finally {
       busy = false;
       connectBtn.disabled = false;
-      connectBtn.textContent = 'Connect';
-      setMessage('Could not save: ' + err.message, 'bad');
+      connectBtn.textContent = 'Save network';
     }
+    await refreshStatus();
   });
 
   $('forget').addEventListener('click', async () => {
     if (busy) return;
-    if (!confirm('Forget the saved Wi-Fi network and reboot into setup mode?')) return;
+    if (!confirm('Remove all saved Wi-Fi networks and reboot into setup mode?')) return;
 
     busy = true;
     $('forget').disabled = true;
     try {
       await api('/api/reset', { method: 'POST', body: '{}' });
-      setMessage('Network forgotten. The device is restarting.', 'good');
+      setMessage('All saved networks forgotten. The device is restarting.', 'good');
       banner.className = 'banner warn';
       banner.textContent = 'Device restarting into setup mode.';
     } catch (err) {
@@ -521,10 +599,20 @@
   });
 
   $('rescan').addEventListener('click', scan);
+  $('refreshSaved').addEventListener('click', loadSaved);
 
   loadSettings();
   refreshStatus().then(scan);
-  pollTimer = setInterval(refreshStatus, 10000);
+
+  /* Background refresh is deliberately slow. User actions already refresh
+   * immediately; returning to the tab also triggers an update. */
+  pollTimer = setInterval(() => {
+    if (!document.hidden) refreshStatus();
+  }, 5 * 60 * 1000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshStatus();
+  });
+  window.addEventListener('focus', refreshStatus);
   window.addEventListener('beforeunload', () => clearInterval(pollTimer));
 })();
 </script>

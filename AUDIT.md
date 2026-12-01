@@ -35,9 +35,10 @@ barrier added but root cause remains, **Accepted** = documented residual risk,
 ### S1 — Unauthenticated settings server and open SoftAP (High)
 
 `components/web_server/web_server.c` registers `/api/settings`,
-`/api/wifi`, `/api/scan` and `/api/reset` without any authentication or
-authorization. `components/wifi_manager/wifi_manager.c` configures the
-provisioning AP with `WIFI_AUTH_OPEN`.
+`/api/wifi`, `/api/wifi/remove`, `/api/networks`, `/api/scan` and `/api/reset`
+without any authentication or authorization.
+`components/wifi_manager/wifi_manager.c` configures the provisioning AP with
+`WIFI_AUTH_OPEN`.
 
 While the QR/settings screen is open, any client that can reach the device can:
 
@@ -45,8 +46,8 @@ While the QR/settings screen is open, any client that can reach the device can:
 - point the device at an attacker-controlled server, which then receives the
   next recording **and the existing bearer keys** (credential and audio
   exfiltration),
-- replace the Wi-Fi credentials,
-- call `POST /api/reset` and make the device forget its network,
+- add, replace, or remove saved Wi-Fi networks,
+- call `POST /api/reset` and make the device forget every saved network,
 - read nearby SSIDs and status (battery, queue, network names).
 
 The server is not up permanently and only binds while the user opens the
@@ -74,8 +75,9 @@ Recommended follow-up:
 
 `components/app_config/app_config.c` stores `std_key`, `dyn_key` and
 `dyn_state` as plain NVS strings; `components/wifi_manager/wifi_manager.c`
-stores `wifi_pass` the same way. Anyone who can read the flash image (physical
-access, debug tools, a backup) can recover the Wi-Fi password and API keys.
+stores the saved-network passwords in `wifi_p0` … `wifi_p7` (and the legacy
+`wifi_pass`) the same way. Anyone who can read the flash image (physical access,
+debug tools, a backup) can recover the Wi-Fi passwords and API keys.
 
 Recommended follow-up: enable NVS encryption with a dedicated key partition
 and an eFuse-protected key, or move long-lived secrets to a protected storage
@@ -181,9 +183,9 @@ pin the Rolodex/Tailscale host certificate if the deployment warrants it.
   and settings lifecycle (the largest file). The new menu table removes some
   branching, but the file should eventually be split into screens plus a small
   navigation core.
-- `components/wifi_manager/wifi_manager.c` owns STA/AP, NVS credentials, a
-  captive DNS server and factory reset. The DNS server in particular is a
-  separate responsibility.
+- `components/wifi_manager/wifi_manager.c` owns STA/AP, saved networks in NVS,
+  the connection manager, a captive DNS server and factory reset. The DNS
+  server in particular is a separate responsibility.
 - `components/web_server/web_server.c` mixes routing, validation, JSON
   rendering and device policy. Extracting per-resource handlers would help.
 - Good: `time_sync` was added as a focused component instead of stuffing SNTP
