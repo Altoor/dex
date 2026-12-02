@@ -2,15 +2,16 @@
 
 Firmware for the **Waveshare ESP32-S3-ePaper-1.54** (V1 and V2).
 
-The firmware is an always-on companion for the **Rolodex** backend: it shows the
-next todo on a 200 × 200 e-paper screen, records voice notes with the BOOT
-button, posts them to a configurable dynamic API, and queues everything while
-offline. Power and e-paper refreshes are treated as scarce resources.
+The firmware is an always-on companion for the **Rolodex** backend: it shows up
+to five open todos on a 200 × 200 e-paper screen, records voice notes with the
+BOOT button, posts them to a configurable dynamic API, and queues everything
+while offline. Power and e-paper refreshes are treated as scarce resources.
 
 ## What it does
 
-- Home screen shows the next open todo from `GET /api/v1/todos`, with a
-  checkmark that marks it done (debounced, with a short undo window).
+- Home screen shows up to five open todos from `GET /api/v1/todos` in a compact
+  list. Long titles wrap over up to three lines; a due date, when present, uses
+  the last line.
 - **BOOT** tap starts a voice recording (max 60 s); another tap stops it and
   uploads it. **PWR** cancels a recording.
 - Recordings are queued and sent in the order they were made. Uploading the next
@@ -19,8 +20,9 @@ offline. Power and e-paper refreshes are treated as scarce resources.
   a card they fall back to RAM (roughly 12 s of audio).
 - Files are deleted from the card/RAM once the upload has been accepted.
 - **PWR** single click runs all checks (API first), then redraws. **PWR** double
-  click toggles the QR/settings screen. Touch: gear opens/closes settings, the
-  checkmark on the home screen completes the todo.
+  click toggles the QR/settings screen.
+- The firmware is button-only; the touch panel is not used. Complete todos from
+  the Rolodex app or web UI.
 - Hold **BOOT for 4 seconds** to open the device menu. Short **BOOT** taps move
   to the next option and **PWR** selects it. The first option deletes all queued
   recordings (with a confirmation step); the last option returns home.
@@ -44,10 +46,9 @@ the security and SOLID audit.
 
 ## Hardware
 
-Waveshare ESP32-S3-Touch-ePaper-1.54 (the firmware also works on the non-touch
-variant and disables touch when the FT6336 does not answer). The firmware does
-not need PSRAM and uses a 4 MB flash layout, so the same binary works on V1 and
-V2 boards.
+Waveshare ESP32-S3-ePaper-1.54 family, including the Touch variant. The
+firmware does not use the touch panel and does not need PSRAM. It uses a 4 MB
+flash layout, so the same binary works on V1 and V2 boards.
 
 A **microSD card (FAT32)** is recommended: it makes the recording queue durable
 across resets and power loss, and holds the full 60-second recordings.
@@ -63,8 +64,6 @@ across resets and power loss, and holds the full 60-second recordings.
 | EPD_MOSI | 13 |
 | PWR button | 18 |
 | BOOT button | 0 |
-| Touch SDA / SCL | 47 / 48 |
-| Touch RST / INT | 7 / 21 |
 | Codec I²C (ES8311) | 0x18 on SDA 47 / SCL 48 |
 | I²S MCLK / BCLK / WS / DIN | 14 / 15 / 38 / 16 |
 | Audio power / PA | 42 (active low) / 46 |
@@ -105,10 +104,9 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
 
 ## Using the device
 
-1. Power on. The screen shows the next todo, or a setup hint if the device has
-   no Rolodex settings yet.
-2. Double-click **PWR** (or tap the gear) to open the settings screen with a QR
-   code.
+1. Power on. The screen shows the open todo list, or a setup message if the
+   device has no Rolodex settings yet.
+2. Double-click **PWR** to open the settings screen with a QR code.
 3. If the device has no Wi-Fi yet, join the open **`dex-XXXX`** network shown on
    the screen. The captive portal usually opens the settings page; otherwise
    scan the QR code or browse to **http://192.168.4.1/**.
@@ -119,13 +117,12 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
 5. On the same settings page, fill in the **Rolodex** section: server URL (for
    example `http://192.168.1.40:4000`), standard API key, dynamic API name
    (slug), dynamic API key, and the state string. Save.
-6. Close the settings screen (double-click **PWR**). The device fetches the next
-   todo and shows it on the home screen.
-7. Tap **BOOT** to record, tap it again to stop and upload. Tap the checkmark to
-   complete the current todo; you have about three seconds to tap again and
-   undo before the update is sent.
+6. Close the settings screen (double-click **PWR**). The device fetches up to
+   five open todos and shows them on the home screen.
+7. Tap **BOOT** to record, tap it again to stop and upload. Complete todos from
+   the Rolodex app or web UI.
 8. Single-click **PWR** to run a manual refresh (drains the queue, polls pending
-   statuses, then re-fetches the todo before redrawing).
+   statuses, then re-fetches the todo list before redrawing).
 9. Hold **BOOT for 4 seconds** to open the menu. Tap **BOOT** to move to the next
    option and press **PWR** to select it. **Clear recordings** asks for
    confirmation, then removes queued audio from the card and RAM; **Back to
@@ -148,7 +145,7 @@ single-network firmware is migrated automatically on first boot.
 
 Background network work is deliberately slow: saved-network reconnects are
 retried every five minutes, and the device checks pending uploads/status and the
-next todo at most every five minutes. Button presses, finished recordings, new
+todo list at most every five minutes. Button presses, finished recordings, new
 Wi-Fi connections, and settings-page actions kick an immediate check instead.
 The settings page also refreshes its own status on focus or every five minutes,
 not every few seconds. A background refresh that finds no change does not wake
@@ -195,18 +192,17 @@ certificate validation cannot succeed.
 | `components/board/` | Pins, power rails/latch, button gestures |
 | `components/epaper/` | SSD1681 SPI driver and refresh LUT |
 | `components/gfx/` | 1-bpp canvas, text, shapes, QR, hourglass, battery |
-| `components/touch_panel/` | FT6336 I²C touch controller |
-| `components/i2c_bus/` | Shared I²C master bus (touch + codec) |
+| `components/i2c_bus/` | I²C master bus for the ES8311 codec |
 | `components/storage/` | microSD mount (optional, 1-bit SDMMC) |
 | `components/battery/` | Battery ADC and charging/USB detection |
 | `components/time_sync/` | SNTP startup for HTTPS certificate validation |
 | `components/recorder/` | ES8311 + I²S capture, WAV, queue (SD first, RAM fallback) |
 | `components/app_config/` | NVS settings and last API result |
-| `components/net_client/` | Todos, PATCH, multipart upload, status polling |
+| `components/net_client/` | Todo list, multipart upload, status polling |
 | `components/qrcodegen/` | Nayuki QR Code generator (MIT) |
 | `components/wifi_manager/` | Saved networks in NVS, auto-connect, STA/AP, scan, captive DNS |
 | `components/web_server/` | HTTP API and embedded mobile settings page |
-| `components/ui/` | Screen state machine, debounce, power/QR lifecycle |
+| `components/ui/` | Screen state machine, compact todo list, power/QR lifecycle |
 
 ## Licenses
 

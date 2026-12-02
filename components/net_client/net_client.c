@@ -21,7 +21,7 @@
 static const char *TAG = "net";
 
 #define HTTP_TIMEOUT_MS   15000
-#define BODY_BUF_SIZE     8192
+#define BODY_BUF_SIZE     12288
 #define MAX_OUTSTANDING   8
 
 /* Background work is intentionally slow to save battery. Actions such as a
@@ -35,16 +35,13 @@ static const char *TAG = "net";
 typedef enum {
     MSG_REFRESH = 0,
     MSG_SEND_ONLY,
-    MSG_PATCH,
 } msg_kind_t;
 
 typedef struct {
     msg_kind_t kind;
     bool force_poll;
-    bool done;
     /* Timer-driven refresh: only wake the UI if a displayed value changed. */
     bool periodic;
-    char todo_id[NET_TODO_ID_MAX];
 } net_msg_t;
 
 typedef struct {
@@ -55,6 +52,8 @@ typedef struct {
 
 typedef struct {
     net_todo_t todo;
+    net_todo_t todos[NET_TODO_MAX];
+    uint8_t todo_count;
     char message[NET_STATUS_MAX];
     char error[NET_ERROR_MAX];
     uint32_t outstanding;
@@ -68,6 +67,8 @@ static volatile bool s_inflight;
 static volatile uint32_t s_outstanding;
 
 static net_todo_t s_todo;
+static net_todo_t s_todos[NET_TODO_MAX];
+static uint8_t s_todo_count;
 static char s_message[NET_STATUS_MAX];
 static char s_error[NET_ERROR_MAX];
 static int64_t s_last_poll_ms;
@@ -92,6 +93,8 @@ static void take_snapshot(net_snapshot_t *snapshot)
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
     snapshot->todo = s_todo;
+    memcpy(snapshot->todos, s_todos, sizeof(snapshot->todos));
+    snapshot->todo_count = s_todo_count;
     snprintf(snapshot->message, sizeof(snapshot->message), "%s", s_message);
     snprintf(snapshot->error, sizeof(snapshot->error), "%s", s_error);
     snapshot->outstanding = s_outstanding;
@@ -623,6 +626,40 @@ static void drain_queue(const app_config_t *cfg)
 
 /* ----------------------------------------------------------------- todo -- */
 
+static void parse_todo_item(cJSON *item, net_todo_t *todo)
+{
+    memset(todo, 0, sizeof(*todo));
+    if (item == NULL) {
+        return;
+    }
+
+    cJSON *id = cJSON_GetObjectItemCaseSensitive(item, "id");
+    cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
+    cJSON *desc = cJSON_GetObjectItemCaseSensitive(item, "description");
+    cJSON *due = cJSON_GetObjectItemCaseSensitive(item, "doByDate");
+    cJSON *done = cJSON_GetObjectItemCaseSensitive(item, "done");
+
+    todo->valid = true;
+    if (cJSON_IsNumber(id)) {
+        snprintf(todo->id, sizeof(todo->id), "%d", id->valueint);
+    } else if (cJSON_IsString(id)) {
+        snprintf(todo->id, sizeof(todo->id), "%s", id->valuestring);
+    }
+
+    if (cJSON_IsString(name) && name->valuestring[0] != '\0') {
+        snprintf(todo->name, sizeof(todo->name), "%s", name->valuestring);
+    } else if (cJSON_IsString(desc) && desc->valuestring[0] != '\0') {
+        snprintf(todo->name, sizeof(todo->name), "%s", desc->valuestring);
+    } else {
+        snprintf(todo->name, sizeof(todo->name), "(untitled todo)");
+    }
+
+    if (cJSON_IsString(due)) {
+        snprintf(todo->due, sizeof(todo->due), "%s", due->valuestring);
+    }
+    todo->done = cJSON_IsTrue(done);
+}
+
 static bool fetch_todo(const app_config_t *cfg)
 {
     if (!app_config_todo_ready(cfg)) {
@@ -632,8 +669,8 @@ static bool fetch_todo(const app_config_t *cfg)
     char url[512];
     if (!format_string(
             url, sizeof(url),
-            "%s/api/v1/todos?done=false&limit=1&includeArchived=false",
-            cfg->server_url)) {
+            "%s/api/v1/todos?done=false&limit=%d&includeArchived=false",
+            cfg->server_url, NET_TODO_MAX)) {
         ESP_LOGW(TAG, "todo URL too long");
         return false;
     }
@@ -655,39 +692,27 @@ static bool fetch_todo(const app_config_t *cfg)
     }
 
     cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
-    net_todo_t todo = {0};
+    net_todo_t todos[NET_TODO_MAX];
+    memset(todos, 0, sizeof(todos));
+    uint8_t count = 0;
 
-    if (cJSON_IsArray(items) && cJSON_GetArraySize(items) > 0) {
-        cJSON *first = cJSON_GetArrayItem(items, 0);
-        cJSON *id = cJSON_GetObjectItemCaseSensitive(first, "id");
-        cJSON *name = cJSON_GetObjectItemCaseSensitive(first, "name");
-        cJSON *desc = cJSON_GetObjectItemCaseSensitive(first, "description");
-        cJSON *due = cJSON_GetObjectItemCaseSensitive(first, "doByDate");
-        cJSON *done = cJSON_GetObjectItemCaseSensitive(first, "done");
-
-        todo.valid = true;
-        if (cJSON_IsNumber(id)) {
-            snprintf(todo.id, sizeof(todo.id), "%d", id->valueint);
-        } else if (cJSON_IsString(id)) {
-            snprintf(todo.id, sizeof(todo.id), "%s", id->valuestring);
+    if (cJSON_IsArray(items)) {
+        cJSON *item = NULL;
+        cJSON_ArrayForEach(item, items) {
+            if (count >= NET_TODO_MAX) {
+                break;
+            }
+            parse_todo_item(item, &todos[count]);
+            count++;
         }
+    }
 
-        if (cJSON_IsString(name) && name->valuestring[0] != '\0') {
-            snprintf(todo.name, sizeof(todo.name), "%s", name->valuestring);
-        } else if (cJSON_IsString(desc)) {
-            snprintf(todo.name, sizeof(todo.name), "%s", desc->valuestring);
-        } else {
-            snprintf(todo.name, sizeof(todo.name), "(untitled todo)");
-        }
-
-        if (cJSON_IsString(due)) {
-            snprintf(todo.due, sizeof(todo.due), "%s", due->valuestring);
-        }
-        todo.done = cJSON_IsTrue(done);
+    net_todo_t first = {0};
+    if (count > 0) {
+        first = todos[0];
     } else {
-        todo.valid = false;
-        todo.empty = true;
-        snprintf(todo.name, sizeof(todo.name), "All clear");
+        first.empty = true;
+        snprintf(first.name, sizeof(first.name), "All clear");
     }
 
     cJSON_Delete(root);
@@ -695,66 +720,13 @@ static bool fetch_todo(const app_config_t *cfg)
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
-    s_todo = todo;
+    s_todo = first;
+    memcpy(s_todos, todos, sizeof(s_todos));
+    s_todo_count = count;
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
     return true;
-}
-
-static void patch_todo(const char *id, bool done)
-{
-    if (id == NULL || id[0] == '\0') {
-        return;
-    }
-
-    app_config_t cfg;
-    app_config_get(&cfg);
-    if (!app_config_todo_ready(&cfg)) {
-        return;
-    }
-
-    char url[256];
-    if (!format_string(url, sizeof(url), "%s/api/v1/todos/%s", cfg.server_url,
-                       id)) {
-        ESP_LOGW(TAG, "todo update URL too long");
-        return;
-    }
-
-    esp_http_client_config_t http_cfg = {
-        .url = url,
-        .method = HTTP_METHOD_PATCH,
-        .timeout_ms = HTTP_TIMEOUT_MS,
-        .buffer_size = 1024,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-    };
-
-    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
-    if (client == NULL) {
-        return;
-    }
-
-    char auth[APP_CONFIG_KEY_MAX + 8];
-    build_auth(&cfg, false, auth, sizeof(auth));
-    const char *body = done ? "{\"done\":true}" : "{\"done\":false}";
-
-    esp_http_client_set_header(client, "Authorization", auth);
-    esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_post_field(client, body, (int)strlen(body));
-
-    esp_err_t err = esp_http_client_perform(client);
-    int status = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
-
-    if (err != ESP_OK || (status != 200 && status != 204)) {
-        char msg[NET_ERROR_MAX];
-        snprintf(msg, sizeof(msg), "todo update failed (HTTP %d)", status);
-        set_error(msg);
-        ESP_LOGW(TAG, "%s", msg);
-    } else {
-        clear_error();
-        ESP_LOGI(TAG, "todo %s -> done=%d", id, done);
-    }
 }
 
 /* --------------------------------------------------------------- worker -- */
@@ -814,11 +786,7 @@ static void worker_task(void *arg)
 
         s_inflight = true;
 
-        if (msg.kind == MSG_PATCH) {
-            clear_error();
-            patch_todo(msg.todo_id, msg.done);
-            run_refresh(true, true);
-        } else if (msg.kind == MSG_SEND_ONLY) {
+        if (msg.kind == MSG_SEND_ONLY) {
             run_refresh(true, false);
         } else {
             run_refresh(msg.force_poll, true);
@@ -868,7 +836,7 @@ esp_err_t net_client_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    if (xTaskCreate(worker_task, "net", 12288, NULL, 5, NULL) != pdPASS) {
+    if (xTaskCreate(worker_task, "net", 16384, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -902,36 +870,26 @@ void net_client_kick(net_kick_reason_t reason)
     xQueueSend(s_queue, &msg, 0);
 }
 
-esp_err_t net_client_patch_done(const char *todo_id, bool done)
+size_t net_client_get_todos(net_todo_t *out, size_t max)
 {
-    if (todo_id == NULL || todo_id[0] == '\0') {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (s_queue == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    size_t count = 0;
 
-    net_msg_t msg = {
-        .kind = MSG_PATCH,
-        .force_poll = true,
-        .done = done,
-    };
-    snprintf(msg.todo_id, sizeof(msg.todo_id), "%s", todo_id);
-    return xQueueSend(s_queue, &msg, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
-}
-
-void net_client_get_todo(net_todo_t *out)
-{
-    if (out == NULL) {
-        return;
-    }
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
-    *out = s_todo;
+    count = s_todo_count;
+    if (out != NULL && max > 0) {
+        if (count > max) {
+            count = max;
+        }
+        memcpy(out, s_todos, count * sizeof(*out));
+    } else if (out != NULL) {
+        count = 0;
+    }
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
+    return count;
 }
 
 bool net_client_is_busy(void)
@@ -963,6 +921,7 @@ void net_client_get_status(net_status_t *out)
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
     out->todo = s_todo;
+    out->todo_count = s_todo_count;
     snprintf(out->message, sizeof(out->message), "%s", s_message);
     snprintf(out->error, sizeof(out->error), "%s", s_error);
     if (s_lock) {

@@ -9,7 +9,6 @@
 #include "epaper.h"
 #include "esp_log.h"
 #include "esp_system.h"
-#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -17,8 +16,6 @@
 #include "net_client.h"
 #include "qrcodegen.h"
 #include "recorder.h"
-#include "storage.h"
-#include "touch.h"
 #include "web_server.h"
 #include "wifi_manager.h"
 
@@ -27,13 +24,15 @@ static const char *TAG = "ui";
 #define UI_QUEUE_DEPTH   16
 #define UI_TASK_STACK    8192
 #define QR_MAX_VERSION   10
-#define GEAR_HITBOX      48
-#define DEBOUNCE_US      (3LL * 1000 * 1000)
 
 #define TOP_BAR_H        31
-#define CHECK_X          168
-#define CHECK_Y          40
-#define CHECK_SIZE       24
+#define TODO_TOP         33
+#define TODO_ROW_H       33
+#define TODO_BULLET_X    8
+#define TODO_BULLET_SIZE 5
+#define TODO_TEXT_X      18
+#define TODO_TEXT_W      (BOARD_EPD_WIDTH - TODO_TEXT_X - 8)
+#define TODO_LINE_H      10
 
 typedef enum {
     UI_EVENT_REFRESH = 0,
@@ -43,17 +42,13 @@ typedef enum {
     UI_EVENT_PWR_DOUBLE,
     UI_EVENT_PWR_LONG,
     UI_EVENT_FACTORY_RESET,
-    UI_EVENT_TAP,
     UI_EVENT_WIFI_CHANGED,
     UI_EVENT_NET_CHANGED,
     UI_EVENT_RECORDER_CHANGED,
-    UI_EVENT_DEBOUNCE,
 } ui_event_type_t;
 
 typedef struct {
     ui_event_type_t type;
-    int x;
-    int y;
 } ui_event_t;
 
 typedef enum {
@@ -75,11 +70,6 @@ static bool s_have_last;
 static uint8_t s_qr[qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VERSION)];
 static uint8_t s_qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VERSION)];
 
-static esp_timer_handle_t s_debounce_timer;
-static bool s_debounce_active;
-static bool s_override_done;
-static bool s_patch_inflight;
-static char s_patch_todo_id[NET_TODO_ID_MAX];
 static bool s_force_next_render;
 
 /* ---------------------------------------------------------------- menu ---- */
@@ -131,15 +121,13 @@ static size_t s_menu_top;
 static bool s_menu_confirm;
 static char s_menu_message[64];
 
-static void post_event(ui_event_type_t type, int x, int y)
+static void post_event(ui_event_type_t type)
 {
     if (s_queue == NULL) {
         return;
     }
     ui_event_t event = {
         .type = type,
-        .x = x,
-        .y = y,
     };
     xQueueSend(s_queue, &event, 0);
 }
@@ -167,17 +155,19 @@ static void draw_home(void)
 {
     gfx_clear(&s_canvas, GFX_WHITE);
 
-    gfx_draw_gear(&s_canvas, 16, 15, 8, GFX_BLACK);
-    gfx_draw_text(&s_canvas, 31, 11, "dex", 1, GFX_BLACK);
-
-    recorder_status_t rec;
-    recorder_get_status(&rec);
+    gfx_draw_text(&s_canvas, 8, 11, "dex", 1, GFX_BLACK);
 
     net_status_t net;
     net_client_get_status(&net);
-    bool busy = net_client_is_busy();
 
-    if (busy) {
+    recorder_status_t rec;
+    recorder_get_status(&rec);
+    if (rec.recording) {
+        gfx_fill_circle(&s_canvas, 116, 15, 4, GFX_BLACK);
+        gfx_draw_text(&s_canvas, 123, 11, "REC", 1, GFX_BLACK);
+    }
+
+    if (net_client_is_busy()) {
         gfx_draw_hourglass(&s_canvas, 140, 9, 11, 14, GFX_BLACK);
     }
 
@@ -190,82 +180,45 @@ static void draw_home(void)
 
     gfx_fill_rect(&s_canvas, 0, TOP_BAR_H, BOARD_EPD_WIDTH, 1, GFX_BLACK);
 
-    net_todo_t todo;
-    net_client_get_todo(&todo);
+    net_todo_t todos[NET_TODO_MAX];
+    size_t count = net_client_get_todos(todos, NET_TODO_MAX);
 
-    gfx_draw_text(&s_canvas, 8, 38, "NEXT TODO", 1, GFX_BLACK);
+    if (count > 0) {
+        for (size_t i = 0; i < count; i++) {
+            const net_todo_t *todo = &todos[i];
+            int row = TODO_TOP + (int)i * TODO_ROW_H;
 
-    if (todo.valid) {
-        gfx_draw_text_wrapped(&s_canvas, 8, 50, 152, todo.name, 2, 4, GFX_BLACK);
-    } else if (todo.empty) {
-        gfx_draw_text(&s_canvas, 8, 56, "All clear", 2, GFX_BLACK);
-        gfx_draw_text(&s_canvas, 8, 80, "Nothing left for today.", 1, GFX_BLACK);
-    } else if (net.todo_ready) {
-        gfx_draw_text(&s_canvas, 8, 56, "Checking...", 2, GFX_BLACK);
-        gfx_draw_text(&s_canvas, 8, 80, "syncing todos", 1, GFX_BLACK);
-    } else {
-        gfx_draw_text(&s_canvas, 8, 56, "Not configured", 2, GFX_BLACK);
-        gfx_draw_text(&s_canvas, 8, 80, "Open settings with", 1, GFX_BLACK);
-        gfx_draw_text(&s_canvas, 8, 92, "2x PWR and set the", 1, GFX_BLACK);
-        gfx_draw_text(&s_canvas, 8, 104, "server and keys.", 1, GFX_BLACK);
+            gfx_fill_rect(&s_canvas, TODO_BULLET_X, row + 2,
+                          TODO_BULLET_SIZE, TODO_BULLET_SIZE, GFX_BLACK);
+
+            int max_lines = todo->due[0] != '\0' ? 2 : 3;
+            int lines = gfx_draw_text_wrapped(
+                &s_canvas, TODO_TEXT_X, row, TODO_TEXT_W, todo->name, 1,
+                max_lines, GFX_BLACK);
+
+            if (todo->due[0] != '\0') {
+                char due[24];
+                snprintf(due, sizeof(due), "Due %.10s", todo->due);
+                gfx_draw_text(&s_canvas, TODO_TEXT_X,
+                              row + lines * TODO_LINE_H, due, 1, GFX_BLACK);
+            }
+        }
+        return;
     }
 
-    if (todo.valid) {
-        char due[40];
-        if (todo.due[0] != '\0') {
-            snprintf(due, sizeof(due), "Due %.10s", todo.due);
-        } else {
-            snprintf(due, sizeof(due), "No due date");
-        }
-        gfx_draw_text(&s_canvas, 8, 132, due, 1, GFX_BLACK);
-
-        bool checked = todo.done;
-        if (s_debounce_active) {
-            checked = s_override_done;
-        }
-        if (s_patch_inflight) {
-            checked = true;
-        }
-        gfx_draw_checkbox(&s_canvas, CHECK_X, CHECK_Y, CHECK_SIZE, checked,
-                          GFX_BLACK);
-    }
-
-    gfx_fill_rect(&s_canvas, 0, 143, BOARD_EPD_WIDTH, 1, GFX_BLACK);
-
-    char status[48];
-    status[0] = '\0';
-
-    if (rec.recording) {
-        snprintf(status, sizeof(status), "RECORDING - BOOT to stop");
-    } else if (s_debounce_active) {
-        snprintf(status, sizeof(status), "done in 3s - tap to undo");
-    } else if (s_patch_inflight) {
-        snprintf(status, sizeof(status), "updating...");
-    } else if (rec.queued > 0 && !net.connected) {
-        snprintf(status, sizeof(status), "%u queued - offline",
-                 (unsigned)rec.queued);
-    } else if (busy) {
-        snprintf(status, sizeof(status), "syncing...");
+    const char *empty_text = NULL;
+    if (net.todo.empty) {
+        empty_text = "All clear";
+    } else if (!net.configured || !net.todo_ready) {
+        empty_text = "Not configured";
+    } else if (!net.connected) {
+        empty_text = "Offline";
     } else if (net.error[0] != '\0') {
-        snprintf(status, sizeof(status), "%.34s", net.error);
-    } else if (rec.queued > 0) {
-        snprintf(status, sizeof(status), "%u queued", (unsigned)rec.queued);
-    } else if (!net.configured) {
-        snprintf(status, sizeof(status), "setup needed");
+        empty_text = "Error";
+    } else {
+        empty_text = "Checking...";
     }
-
-    if (status[0] != '\0') {
-        gfx_draw_text_centered(&s_canvas, 148, status, 1, GFX_BLACK);
-    }
-
-    const char *boot_hint = rec.recording
-                                ? "BOOT: stop   PWR: cancel"
-                                : (rec.available ? "BOOT: record   hold: menu"
-                                                 : "microphone unavailable");
-    gfx_draw_text_centered(&s_canvas, 163, boot_hint, 1, GFX_BLACK);
-    gfx_draw_text_centered(&s_canvas, 175, "PWR: sync   2x PWR: settings", 1,
-                           GFX_BLACK);
-    gfx_draw_text_centered(&s_canvas, 187, "hold both 15s: reset", 1, GFX_BLACK);
+    gfx_draw_text_centered(&s_canvas, 92, empty_text, 2, GFX_BLACK);
 }
 
 /* --------------------------------------------------------- settings ------ */
@@ -307,8 +260,7 @@ static void draw_settings(void)
 {
     gfx_clear(&s_canvas, GFX_WHITE);
 
-    gfx_draw_gear(&s_canvas, 16, 15, 8, GFX_BLACK);
-    gfx_draw_text(&s_canvas, 31, 11, "Settings", 1, GFX_BLACK);
+    gfx_draw_text(&s_canvas, 8, 11, "Settings", 1, GFX_BLACK);
 
     if (net_client_is_busy()) {
         gfx_draw_hourglass(&s_canvas, 140, 9, 11, 14, GFX_BLACK);
@@ -345,8 +297,7 @@ static void draw_settings(void)
         snprintf(footer, sizeof(footer), "queued %u - no calls yet",
                  (unsigned)rec.queued);
     }
-    gfx_draw_text_centered(&s_canvas, 171, footer, 1, GFX_BLACK);
-    gfx_draw_text_centered(&s_canvas, 184, "gear / 2x PWR = close", 1, GFX_BLACK);
+    gfx_draw_text_centered(&s_canvas, 181, footer, 1, GFX_BLACK);
 }
 
 static void draw_powering_off(void)
@@ -501,16 +452,6 @@ static void close_settings(void)
     render_current(false);
 }
 
-static void cancel_debounce(void)
-{
-    if (s_debounce_active && s_debounce_timer) {
-        esp_timer_stop(s_debounce_timer);
-    }
-    s_debounce_active = false;
-    s_override_done = false;
-    s_patch_inflight = false;
-}
-
 static void handle_boot(void)
 {
     recorder_status_t rec;
@@ -620,54 +561,8 @@ static void menu_select(void)
     render_current(true);
 }
 
-static void handle_checkmark(void)
-{
-    net_todo_t todo;
-    net_client_get_todo(&todo);
-
-    if (!todo.valid || todo.id[0] == '\0' || s_patch_inflight) {
-        return;
-    }
-
-    if (s_debounce_active) {
-        /* Undo before the PATCH leaves the device. */
-        if (s_debounce_timer) {
-            esp_timer_stop(s_debounce_timer);
-        }
-        s_debounce_active = false;
-        s_override_done = false;
-        render_current(false);
-        return;
-    }
-
-    snprintf(s_patch_todo_id, sizeof(s_patch_todo_id), "%s", todo.id);
-    s_override_done = true;
-    s_debounce_active = true;
-    if (s_debounce_timer) {
-        esp_timer_start_once(s_debounce_timer, DEBOUNCE_US);
-    }
-    render_current(false);
-}
-
-static void handle_tap(int x, int y)
-{
-    if (x < GEAR_HITBOX && y < GEAR_HITBOX) {
-        if (s_screen == SCREEN_HOME) {
-            open_settings();
-        } else if (s_screen == SCREEN_SETTINGS) {
-            close_settings();
-        }
-        return;
-    }
-
-    if (s_screen == SCREEN_HOME && x >= 156 && y >= 34 && y <= 78) {
-        handle_checkmark();
-    }
-}
-
 static void handle_factory_reset(void)
 {
-    cancel_debounce();
     web_server_stop();
     s_screen = SCREEN_RESETTING;
     render_current(true);
@@ -685,7 +580,6 @@ static void handle_factory_reset(void)
 
 static void handle_power_off(void)
 {
-    cancel_debounce();
     web_server_stop();
     s_screen = SCREEN_POWERING_OFF;
     render_current(true);
@@ -695,12 +589,6 @@ static void handle_power_off(void)
 }
 
 /* --------------------------------------------------------------- task ----- */
-
-static void debounce_cb(void *arg)
-{
-    (void)arg;
-    post_event(UI_EVENT_DEBOUNCE, 0, 0);
-}
 
 static void ui_task(void *arg)
 {
@@ -773,10 +661,6 @@ static void ui_task(void *arg)
             handle_factory_reset();
             break;
 
-        case UI_EVENT_TAP:
-            handle_tap(event.x, event.y);
-            break;
-
         case UI_EVENT_WIFI_CHANGED:
             if (s_screen == SCREEN_HOME || s_screen == SCREEN_SETTINGS) {
                 render_current(false);
@@ -784,11 +668,6 @@ static void ui_task(void *arg)
             break;
 
         case UI_EVENT_NET_CHANGED:
-            if (s_patch_inflight) {
-                s_patch_inflight = false;
-                s_debounce_active = false;
-                s_override_done = false;
-            }
             if (s_screen == SCREEN_HOME || s_screen == SCREEN_SETTINGS) {
                 render_current(s_force_next_render);
                 s_force_next_render = false;
@@ -797,24 +676,6 @@ static void ui_task(void *arg)
 
         case UI_EVENT_RECORDER_CHANGED:
             if (s_screen == SCREEN_HOME || s_screen == SCREEN_SETTINGS) {
-                render_current(false);
-            }
-            break;
-
-        case UI_EVENT_DEBOUNCE:
-            if (s_debounce_active) {
-                s_debounce_active = false;
-                s_patch_inflight = true;
-                esp_err_t err =
-                    net_client_patch_done(s_patch_todo_id, s_override_done);
-                if (err != ESP_OK) {
-                    /* Network worker not running: drop the optimistic check so
-                     * the screen does not lie about the todo state. */
-                    ESP_LOGW(TAG, "could not queue todo update: %s",
-                             esp_err_to_name(err));
-                    s_patch_inflight = false;
-                    s_override_done = false;
-                }
                 render_current(false);
             }
             break;
@@ -831,60 +692,47 @@ static void on_board_event(board_event_t event)
 {
     switch (event) {
     case BOARD_EVENT_BOOT_CLICK:
-        post_event(UI_EVENT_BOOT, 0, 0);
+        post_event(UI_EVENT_BOOT);
         break;
     case BOARD_EVENT_BOOT_LONG:
-        post_event(UI_EVENT_BOOT_LONG, 0, 0);
+        post_event(UI_EVENT_BOOT_LONG);
         break;
     case BOARD_EVENT_PWR_SINGLE:
-        post_event(UI_EVENT_PWR_SINGLE, 0, 0);
+        post_event(UI_EVENT_PWR_SINGLE);
         break;
     case BOARD_EVENT_PWR_DOUBLE:
-        post_event(UI_EVENT_PWR_DOUBLE, 0, 0);
+        post_event(UI_EVENT_PWR_DOUBLE);
         break;
     case BOARD_EVENT_PWR_LONG:
-        post_event(UI_EVENT_PWR_LONG, 0, 0);
+        post_event(UI_EVENT_PWR_LONG);
         break;
     case BOARD_EVENT_FACTORY_RESET:
-        post_event(UI_EVENT_FACTORY_RESET, 0, 0);
+        post_event(UI_EVENT_FACTORY_RESET);
         break;
     default:
         break;
     }
 }
 
-static void on_touch(int x, int y)
-{
-    post_event(UI_EVENT_TAP, x, y);
-}
-
 void ui_notify_wifi_changed(void)
 {
-    post_event(UI_EVENT_WIFI_CHANGED, 0, 0);
+    post_event(UI_EVENT_WIFI_CHANGED);
 }
 
 void ui_notify_net_changed(void)
 {
-    post_event(UI_EVENT_NET_CHANGED, 0, 0);
+    post_event(UI_EVENT_NET_CHANGED);
 }
 
 void ui_notify_recorder_changed(void)
 {
-    post_event(UI_EVENT_RECORDER_CHANGED, 0, 0);
+    post_event(UI_EVENT_RECORDER_CHANGED);
 }
 
 esp_err_t ui_start(void)
 {
     s_queue = xQueueCreate(UI_QUEUE_DEPTH, sizeof(ui_event_t));
     if (s_queue == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    const esp_timer_create_args_t timer_args = {
-        .callback = debounce_cb,
-        .name = "ui_debounce",
-    };
-    if (esp_timer_create(&timer_args, &s_debounce_timer) != ESP_OK) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -901,12 +749,7 @@ esp_err_t ui_start(void)
         ESP_LOGW(TAG, "buttons unavailable: %s", esp_err_to_name(err));
     }
 
-    err = touch_start(on_touch);
-    if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
-        ESP_LOGW(TAG, "touch unavailable: %s", esp_err_to_name(err));
-    }
-
     /* First paint happens immediately; the boot-time API check redraws it. */
-    post_event(UI_EVENT_REFRESH, 0, 0);
+    post_event(UI_EVENT_REFRESH);
     return ESP_OK;
 }

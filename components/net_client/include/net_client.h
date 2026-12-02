@@ -1,10 +1,12 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
 
+#define NET_TODO_MAX      5
 #define NET_TODO_ID_MAX   40
 #define NET_TODO_NAME_MAX 200
 #define NET_TODO_DUE_MAX  40
@@ -26,7 +28,8 @@ typedef struct {
     bool connected;
     bool todo_ready;
     bool hook_ready;
-    net_todo_t todo;
+    net_todo_t todo;      /* first open todo, for the settings page */
+    uint8_t todo_count;   /* number of items in the current list */
     uint32_t queued;
     char message[NET_STATUS_MAX];
     char error[NET_ERROR_MAX];
@@ -49,9 +52,11 @@ void net_client_set_event_callback(net_event_cb_t cb);
 /* Non-blocking. Safe from any task. */
 void net_client_kick(net_kick_reason_t reason);
 
-/* Debounced PATCH from the UI; the worker performs it asynchronously. */
-esp_err_t net_client_patch_done(const char *todo_id, bool done);
+/*
+ * Copy up to `max` open todos in server order and return how many were
+ * copied. Pass NULL to query the current count.
+ */
+size_t net_client_get_todos(net_todo_t *out, size_t max);
 
-void net_client_get_todo(net_todo_t *out);
 bool net_client_is_busy(void);
 void net_client_get_status(net_status_t *out);

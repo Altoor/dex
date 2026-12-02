@@ -28,7 +28,6 @@ void gfx_set_pixel(gfx_canvas_t *canvas, int x, int y, gfx_color_t color);
 void gfx_fill_rect(gfx_canvas_t *canvas, int x, int y, int w, int h, gfx_color_t color);
 void gfx_draw_rect(gfx_canvas_t *canvas, int x, int y, int w, int h, gfx_color_t color);
 void gfx_fill_circle(gfx_canvas_t *canvas, int cx, int cy, int radius, gfx_color_t color);
-void gfx_draw_gear(gfx_canvas_t *canvas, int cx, int cy, int radius, gfx_color_t color);
 void gfx_draw_line(gfx_canvas_t *canvas, int x0, int y0, int x1, int y1,
                    gfx_color_t color);
 
@@ -48,5 +47,3 @@ void gfx_draw_hourglass(gfx_canvas_t *canvas, int x, int y, int w, int h,
                         gfx_color_t color);
 void gfx_draw_battery(gfx_canvas_t *canvas, int x, int y, int percent,
                       bool charging, gfx_color_t color);
-void gfx_draw_checkbox(gfx_canvas_t *canvas, int x, int y, int size, bool checked,
-                       gfx_color_t color);

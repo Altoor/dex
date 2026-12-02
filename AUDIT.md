@@ -179,10 +179,9 @@ pin the Rolodex/Tailscale host certificate if the deployment warrants it.
 
 ### Single Responsibility Principle
 
-- `components/ui/ui.c` owns screen rendering, input routing, debounce, power
-  and settings lifecycle (the largest file). The new menu table removes some
-  branching, but the file should eventually be split into screens plus a small
-  navigation core.
+- `components/ui/ui.c` owns screen rendering, input routing, power and settings
+  lifecycle (the largest file). The menu table removes some branching, but the
+  file should eventually be split into screens plus a small navigation core.
 - `components/wifi_manager/wifi_manager.c` owns STA/AP, saved networks in NVS,
   the connection manager, a captive DNS server and factory reset. The DNS
   server in particular is a separate responsibility.
@@ -212,8 +211,8 @@ pin the Rolodex/Tailscale host certificate if the deployment warrants it.
 
 - Modules depend on concrete headers rather than abstract interfaces. For
   firmware this keeps code small; events already use callbacks
-  (`board`, `wifi_manager`, `net_client`, `recorder`, `touch`) which is the
-  important decoupling.
+  (`board`, `wifi_manager`, `net_client`, `recorder`) which is the important
+  decoupling.
 - `app_main.c` acts as the composition root, which is good.
 
 ### Other code-quality notes

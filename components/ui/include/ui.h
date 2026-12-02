@@ -3,9 +3,8 @@
 #include "esp_err.h"
 
 /*
- * Create the UI queue, start the render task, and start the button and touch
- * input tasks. Call after the display, Wi-Fi manager and network client are
- * initialised.
+ * Create the UI queue, start the render task, and start the button input task.
+ * Call after the display, Wi-Fi manager and network client are initialised.
  */
 esp_err_t ui_start(void);
 

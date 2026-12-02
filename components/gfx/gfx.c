@@ -1,6 +1,5 @@
 #include "gfx.h"
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -82,23 +81,6 @@ void gfx_fill_circle(gfx_canvas_t *canvas, int cx, int cy, int radius, gfx_color
             }
         }
     }
-}
-
-void gfx_draw_gear(gfx_canvas_t *canvas, int cx, int cy, int radius, gfx_color_t color)
-{
-    const int teeth = 8;
-    const float pi2 = 6.28318530718f;
-    gfx_color_t hole = color == GFX_BLACK ? GFX_WHITE : GFX_BLACK;
-
-    for (int i = 0; i < teeth; i++) {
-        float angle = (pi2 * (float)i) / (float)teeth;
-        int tx = cx + (int)lroundf(cosf(angle) * (float)radius * 0.98f);
-        int ty = cy + (int)lroundf(sinf(angle) * (float)radius * 0.98f);
-        gfx_fill_circle(canvas, tx, ty, radius / 3, color);
-    }
-
-    gfx_fill_circle(canvas, cx, cy, (radius * 4) / 5, color);
-    gfx_fill_circle(canvas, cx, cy, (radius * 2) / 5, hole);
 }
 
 int gfx_text_width(const char *text, int scale)
@@ -281,27 +263,4 @@ void gfx_draw_battery(gfx_canvas_t *canvas, int x, int y, int percent,
         gfx_fill_rect(canvas, bx + 1, y + 4, 2, 2, color);
         gfx_fill_rect(canvas, bx + 0, y + 6, 2, 2, color);
     }
-}
-
-void gfx_draw_checkbox(gfx_canvas_t *canvas, int x, int y, int size, bool checked,
-                       gfx_color_t color)
-{
-    gfx_draw_rect(canvas, x, y, size, size, color);
-    gfx_draw_rect(canvas, x + 1, y + 1, size - 2, size - 2, color);
-
-    if (!checked) {
-        return;
-    }
-
-    int x0 = x + size / 4;
-    int y0 = y + size / 2;
-    int x1 = x + size / 2;
-    int y1 = y + 3 * size / 4;
-    int x2 = x + 3 * size / 4;
-    int y2 = y + size / 4;
-
-    gfx_draw_line(canvas, x0, y0, x1, y1, color);
-    gfx_draw_line(canvas, x1, y1, x2, y2, color);
-    gfx_draw_line(canvas, x0 + 1, y0, x1 + 1, y1, color);
-    gfx_draw_line(canvas, x1, y1 - 1, x2, y2 - 1, color);
 }

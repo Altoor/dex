@@ -5,7 +5,7 @@
 
 #include "esp_err.h"
 
-/* Waveshare ESP32-S3-Touch-ePaper-1.54 (V1 and V2) hardware definitions. */
+/* Waveshare ESP32-S3-ePaper-1.54 family (V1 and V2). */
 
 #define BOARD_EPD_WIDTH  200
 #define BOARD_EPD_HEIGHT 200
@@ -25,14 +25,11 @@
 #define BOARD_BUTTON_BOOT_PIN 0
 #define BOARD_BUTTON_PWR_PIN  18
 
-/* FT6336 capacitive touch (Touch-ePaper variant). */
-#define BOARD_TOUCH_I2C_SDA 47
-#define BOARD_TOUCH_I2C_SCL 48
-#define BOARD_TOUCH_RST_PIN 7
-#define BOARD_TOUCH_INT_PIN 21
-#define BOARD_TOUCH_ADDR    0x38
+/* I2C bus pins (shared by the ES8311 codec). */
+#define BOARD_I2C_SDA 47
+#define BOARD_I2C_SCL 48
 
-/* ES8311 codec, on the shared I2C bus (7-bit address). */
+/* ES8311 codec, on the I2C bus (7-bit address). */
 #define BOARD_CODEC_I2C_ADDR 0x18
 
 /* I2S microphone path. */
