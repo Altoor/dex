@@ -1,6 +1,6 @@
 # dex — security and SOLID audit
 
-Date: 2026-11-30
+Date: 2026-12-09
 
 Scope: the first-party firmware in `main/` and `components/`. Third-party
 managed components, ESP-IDF, and the physical board are out of scope except
@@ -30,7 +30,8 @@ barrier added but root cause remains, **Accepted** = documented residual risk,
 | S9 | Low | No rate limiting on the HTTP API | Accepted (bounded) |
 | S10 | Low | Silent `snprintf` truncation in URL/auth construction | Fixed |
 | S11 | Info | Settings page output could have been XSS-prone | Verified safe |
-| S12 | Info | TLS uses the Espressif CA bundle, no certificate pinning | Accepted |
+| S12 | Info | TLS uses the Espressif CA bundle; `*.ts.net` pins Let's Encrypt roots | Accepted |
+| S13 | Low | Last todo list is cached unencrypted in NVS and shown while offline | Accepted (same as S2) |
 
 ### S1 — Unauthenticated settings server and open SoftAP (High)
 
@@ -122,11 +123,16 @@ Fixed/mitigated: `request_is_json()` now gates `/api/settings`, `/api/wifi` and
 
 - `server_url` now must be an absolute `http://`/`https://` URL with a host and
   no whitespace/control characters. This prevents malformed URLs and
-  request-line/header injection attempts.
+  request-line/header injection attempts. It is treated as the Rolodex base URL
+  (for example `http://host:4000/api`, or just the host for a Funnel root); the
+  firmware appends `/v1/...` or `/hooks/...` to it.
 - `dynamic_slug` is limited to letters, digits, `-`, `_` and `.`, so it cannot
   inject path segments such as `../`.
 - API keys reject control characters (they end up in an HTTP header).
 - `state` rejects CR/LF (it is embedded in the multipart body).
+- Category names are trimmed, limited to 8 × 31 bytes, reject control characters
+  and are de-duplicated case-insensitively. They are percent-encoded before use
+  as a query parameter.
 - String fields that would be truncated are rejected instead of silently cut.
 
 ### S7 — Untrusted/oversized SD files (Fixed)
@@ -169,22 +175,108 @@ this pass provides defence in depth.
 
 ### S12 — Certificates (Accepted)
 
-All HTTPS clients attach the full Espressif CA bundle and keep hostname
-verification enabled. There is no certificate pinning, so a compromised public
-CA (or a user-installed proxy CA, if the bundle is replaced in a future build)
-could intercept traffic. For a personal device this is a reasonable trade-off;
-pin the Rolodex/Tailscale host certificate if the deployment warrants it.
+All HTTPS clients keep hostname verification enabled. Non-`*.ts.net` hosts use
+the full Espressif CA bundle. For `*.ts.net` hosts the firmware pins the current
+Let's Encrypt roots (Root YE and ISRG X1/X2); this narrows the trust set, avoids
+the server's cross-signed X2/X1 validation path, and works around an RSA
+verification that could exhaust the heap on the device. Other public CAs are not
+accepted for `*.ts.net`, and a future Let's Encrypt root rotation will need the
+pinned PEM updated. A compromised Let's Encrypt root could still intercept
+traffic; for a personal device this is a reasonable trade-off. Pin the exact
+host certificate instead if the deployment warrants it.
+
+### S13 — Cached todo list at rest (Low, accepted)
+
+`components/net_client/net_client.c` writes the last successfully fetched todo
+list to the `dextodo` NVS namespace so the e-paper can keep showing it while
+offline and after power-off. The cache contains up to five all-category todo
+titles plus up to five titles for each of the eight configured categories (with
+their due dates and category names), not API keys or Wi-Fi passwords. Names use
+a compact 64-byte slot to keep the blob near 5.2 KB; if the 24 KB partition is
+full, the old blob is erased and replaced. It has the same physical-access
+exposure as the secrets in S2 and is erased by the factory-reset path
+(`nvs_flash_erase`). The cache is never sent to the network; it is only read for
+local rendering. If todo text is sensitive, enable NVS encryption together with
+the S2 follow-up.
+
+### Category configuration notes (v7)
+
+- Categories are display filters, not an authorization boundary: they are edited
+  by the same unauthenticated settings page as the rest of the Rolodex settings.
+- `POST /api/settings` accepts at most 8 category names of 31 bytes each, trims
+  surrounding whitespace, rejects control characters, and removes
+  case-insensitive duplicates. `app_config_save()` clamps the count and forces
+  NUL termination again.
+- Category names are percent-encoded before being appended to the todo query
+  string. Unreserved characters pass through; everything else becomes `%XX`, so
+  spaces, `&`, `#`, quotes and non-ASCII bytes cannot inject or truncate the
+  request line. The all-category request omits `category` entirely.
+- The settings page escapes category names before inserting them into HTML, and
+  the e-paper draws them with the bitmap font, so they cannot inject markup.
+- Category names and cached todo categories are returned by `GET /api/settings` /
+  the status view only inside the existing on-demand settings-server boundary.
+
+### DNS fallback notes (v8)
+
+- The device uses the DHCP-provided DNS first, then `1.1.1.1` as a backup and
+  `8.8.8.8` as a last resort. This keeps public Funnel/tailnet names resolvable
+  when a local resolver filters or cannot answer them.
+- A DHCP-provided backup server is preserved; the public servers only fill empty
+  slots.
+- Networks that block outbound DNS still cannot resolve public names, and the
+  fallback adds a few seconds of retry delay before a lookup finally fails.
+
+### TLS trust notes (v9)
+
+- The Tailscale Funnel certificate now chains through Let's Encrypt `Root YE`,
+  which is newer than the root list in this ESP-IDF. A custom CA bundle entry
+  adds it for non-tailnet HTTPS hosts.
+- For `*.ts.net` hosts the firmware uses a pinned PEM containing `Root YE` and
+  the older `ISRG Root X1/X2`. mbedTLS can stop at `Root YE` instead of
+  validating the server's cross-signed X2/X1 chain. That avoids an RSA
+  verification step that returned `MBEDTLS_ERR_RSA_PUBLIC_FAILED` combined with
+  an MPI allocation failure on the device.
+- Hostname verification and certificate validity checks stay enabled. Only the
+  set of trusted roots is narrowed for `*.ts.net`.
+- The 32 KB HTTP response buffer is now static rather than heap-allocated, which
+  leaves a larger contiguous heap block for the TLS handshake.
+
+### Power-management notes (v6)
+
+- The idle timeout is validated to 0–1440 minutes (`0` = never) on the settings
+  API and clamped again in `app_config_save()`.
+- Only real interaction refreshes the idle clock: button presses and successful
+  settings/Wi-Fi changes from the web page. Background polls do not.
+- The idle timer is suspended while a recording is in progress so a recording
+  cannot be cut off by a power-off.
+- The button task consumes the PWR press that powered the board on before it
+  starts normal sampling. This prevents the wake press from also running a
+  single-click action or a 3-second power-off.
+- The button task counts PWR clicks for the 350 ms window. A long press or the
+  15-second factory-reset combo clears a pending single/double count, so it
+  cannot fire a stale action afterwards.
+- `board_power_off()` enables the PWR pull-up in deep sleep before lowering the
+  battery latch, so a USB-powered board can wake on PWR.
+- The todo cache is written only when the fetched list changes, which limits NVS
+  wear. A failed or offline fetch leaves the previous cache intact.
 
 ## SOLID review
 
 ### Single Responsibility Principle
 
 - `components/ui/ui.c` owns screen rendering, input routing, power and settings
-  lifecycle (the largest file). The menu table removes some branching, but the
-  file should eventually be split into screens plus a small navigation core.
+  lifecycle (the largest file). It also runs the idle-timeout check. The menu
+  table removes some branching, but the file should eventually be split into
+  screens plus a small navigation core.
+- `components/board/board.c` owns pins, power rails/latch, button gestures and
+  the low-level activity timestamp. The idle *policy* lives in the UI, so the
+  board layer does not need to know about `app_config` or screens.
 - `components/wifi_manager/wifi_manager.c` owns STA/AP, saved networks in NVS,
   the connection manager, a captive DNS server and factory reset. The DNS
   server in particular is a separate responsibility.
+- `components/net_client/net_client.c` owns HTTP, upload queue draining and the
+  durable last-todo cache. Persistence could eventually move to a small storage
+  helper if more cached views are added.
 - `components/web_server/web_server.c` mixes routing, validation, JSON
   rendering and device policy. Extracting per-resource handlers would help.
 - Good: `time_sync` was added as a focused component instead of stuffing SNTP
@@ -227,6 +319,17 @@ pin the Rolodex/Tailscale host certificate if the deployment warrants it.
 - Error strings and status fields are fixed-size and copied with `snprintf`,
   which is consistent and safe, but truncation is silent in display paths; that
   is acceptable for UI text.
+
+### Boot reliability note (v10)
+
+- System power management (`CONFIG_PM_ENABLE`) is disabled. ESP-IDF compiles
+  `esp_pm_impl_isr_hook` into every interrupt vector when PM is enabled; on an
+  idle core it can enter a PM mode/frequency switch while the other core is
+  disabling flash caches for an NVS erase. The two cores can then wait on each
+  other until the interrupt watchdog resets the device. The CPU now stays at
+  160 MHz; Wi-Fi modem sleep is independent and remains available.
+- Boot logs report whether the cached todo list was loaded, so a future stall
+  around NVS can be localized without an unreliable backtrace.
 
 ## Summary
 

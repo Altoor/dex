@@ -4,6 +4,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -19,6 +20,18 @@ static const char *k_button_name[] = {
 };
 
 static board_event_cb_t s_event_cb;
+static volatile uint32_t s_last_activity_s;
+
+void board_note_activity(void)
+{
+    s_last_activity_s = (uint32_t)(esp_timer_get_time() / 1000000);
+}
+
+uint32_t board_idle_seconds(void)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000000);
+    return now - s_last_activity_s;
+}
 
 static void emit(board_event_t event)
 {
@@ -65,6 +78,7 @@ esp_err_t board_init(void)
     board_pa_enable(false);
 
     ESP_LOGI(TAG, "power rails ready (EPD on, battery latched)");
+    board_note_activity();
     return ESP_OK;
 }
 
@@ -75,13 +89,16 @@ void board_power_off(void)
     board_pa_enable(false);
     board_audio_power(false);
     board_epd_power(false);
+
+    /* On USB the rail stays up, so park in deep sleep and wake on PWR. The
+     * pull-up must also be active in deep sleep for the low-level wake. */
+    gpio_sleep_set_pull_mode(BOARD_BUTTON_PWR_PIN, GPIO_PULLUP_ONLY);
+    esp_sleep_enable_ext1_wakeup_io(1ULL << BOARD_BUTTON_PWR_PIN,
+                                    ESP_EXT1_WAKEUP_ANY_LOW);
+
     vTaskDelay(pdMS_TO_TICKS(120));
 
     gpio_set_level(BOARD_VBAT_PIN_PWR, 0);
-
-    /* On USB the rail stays up, so park in deep sleep and wake on PWR. */
-    esp_sleep_enable_ext1_wakeup_io(1ULL << BOARD_BUTTON_PWR_PIN,
-                                    ESP_EXT1_WAKEUP_ANY_LOW);
     esp_deep_sleep_start();
 }
 
@@ -93,13 +110,21 @@ static void button_task(void *arg)
     TickType_t press_start[2] = {0, 0};
 
     bool boot_long_fired = false;
-    bool pwr_pending_single = false;
-    TickType_t pwr_pending_since = 0;
-    bool pwr_second_press = false;
+    uint8_t pwr_click_count = 0;
+    bool pwr_click_pending = false;
+    TickType_t pwr_click_since = 0;
     bool pwr_long_fired = false;
 
     TickType_t both_start = 0;
     bool reset_fired = false;
+
+    /* The press that powered the board on (or woke it from deep sleep) must not
+     * become a normal PWR action. Wait for it to be released before sampling. */
+    TickType_t wake_wait = xTaskGetTickCount();
+    while (gpio_get_level(BOARD_BUTTON_PWR_PIN) == 0 &&
+           (xTaskGetTickCount() - wake_wait) < pdMS_TO_TICKS(10000)) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
 
     for (;;) {
         for (int i = 0; i < 2; i++) {
@@ -118,13 +143,10 @@ static void button_task(void *arg)
 
                 if (raw) {
                     press_start[i] = now;
+                    board_note_activity();
                     ESP_LOGI(TAG, "%s down", k_button_name[i]);
 
                     if (i == 1) {
-                        /* A second PWR press inside the window cancels the
-                         * still-pending single click. */
-                        pwr_second_press = pwr_pending_single;
-                        pwr_pending_single = false;
                         pwr_long_fired = false;
                     } else {
                         boot_long_fired = false;
@@ -138,22 +160,23 @@ static void button_task(void *arg)
                             ESP_LOGI(TAG, "BOOT click");
                             emit(BOARD_EVENT_BOOT_CLICK);
                         }
-                    } else {
-                        bool was_second = pwr_second_press;
-                        pwr_second_press = false;
+                    } else if (!reset_fired && !pwr_long_fired &&
+                               held < pdMS_TO_TICKS(BOARD_CLICK_MAX_MS)) {
+                        /* Count clicks and resolve single/double/triple when
+                         * the click window expires. The third press is emitted
+                         * immediately because there is nothing longer to wait
+                         * for. */
+                        if (pwr_click_count < UINT8_MAX) {
+                            pwr_click_count++;
+                        }
+                        pwr_click_since = now;
+                        pwr_click_pending = true;
 
-                        if (reset_fired || pwr_long_fired) {
-                            /* already handled */
-                        } else if (held >= pdMS_TO_TICKS(BOARD_PWR_LONG_MS)) {
-                            emit(BOARD_EVENT_PWR_LONG);
-                        } else if (held < pdMS_TO_TICKS(BOARD_CLICK_MAX_MS)) {
-                            if (was_second) {
-                                ESP_LOGI(TAG, "PWR double click");
-                                emit(BOARD_EVENT_PWR_DOUBLE);
-                            } else {
-                                pwr_pending_single = true;
-                                pwr_pending_since = now;
-                            }
+                        if (pwr_click_count >= 3) {
+                            pwr_click_pending = false;
+                            pwr_click_count = 0;
+                            ESP_LOGI(TAG, "PWR triple click");
+                            emit(BOARD_EVENT_PWR_TRIPLE);
                         }
                     }
                 }
@@ -162,12 +185,20 @@ static void button_task(void *arg)
 
         TickType_t now = xTaskGetTickCount();
 
-        /* Resolve a single PWR click after the double-click window. */
-        if (pwr_pending_single &&
-            (now - pwr_pending_since) >= pdMS_TO_TICKS(BOARD_DOUBLE_CLICK_MS)) {
-            pwr_pending_single = false;
-            ESP_LOGI(TAG, "PWR single click");
-            emit(BOARD_EVENT_PWR_SINGLE);
+        /* Resolve a pending PWR click after the multi-click window. */
+        if (!stable[1] && pwr_click_pending &&
+            (now - pwr_click_since) >= pdMS_TO_TICKS(BOARD_DOUBLE_CLICK_MS)) {
+            uint8_t clicks = pwr_click_count;
+            pwr_click_pending = false;
+            pwr_click_count = 0;
+
+            if (clicks == 1) {
+                ESP_LOGI(TAG, "PWR single click");
+                emit(BOARD_EVENT_PWR_SINGLE);
+            } else if (clicks == 2) {
+                ESP_LOGI(TAG, "PWR double click");
+                emit(BOARD_EVENT_PWR_DOUBLE);
+            }
         }
 
         /* Long BOOT press opens the device menu. Suppress it while PWR is held
@@ -184,7 +215,8 @@ static void button_task(void *arg)
         if (stable[1] && !stable[0] && !reset_fired && !pwr_long_fired &&
             (now - press_start[1]) >= pdMS_TO_TICKS(BOARD_PWR_LONG_MS)) {
             pwr_long_fired = true;
-            pwr_pending_single = false;
+            pwr_click_pending = false;
+            pwr_click_count = 0;
             ESP_LOGI(TAG, "PWR long press");
             emit(BOARD_EVENT_PWR_LONG);
         }
@@ -198,7 +230,8 @@ static void button_task(void *arg)
                        (now - both_start) >=
                            pdMS_TO_TICKS(BOARD_FACTORY_RESET_HOLD_MS)) {
                 reset_fired = true;
-                pwr_pending_single = false;
+                pwr_click_pending = false;
+                pwr_click_count = 0;
                 ESP_LOGW(TAG, "factory reset combo triggered");
                 emit(BOARD_EVENT_FACTORY_RESET);
             }

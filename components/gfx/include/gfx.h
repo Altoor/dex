@@ -37,6 +37,17 @@ void gfx_draw_text(gfx_canvas_t *canvas, int x, int y, const char *text, int sca
 void gfx_draw_text_centered(gfx_canvas_t *canvas, int y, const char *text, int scale,
                             gfx_color_t color);
 
+/*
+ * A larger 10x10 rendering of the same 5x7 glyphs, for the todo names.
+ * Its line height is 11 px so three lines still fit in a 33 px row.
+ */
+int gfx_text_width_10x10(const char *text);
+void gfx_draw_text_10x10(gfx_canvas_t *canvas, int x, int y, const char *text,
+                         gfx_color_t color);
+int gfx_draw_text_wrapped_10x10(gfx_canvas_t *canvas, int x, int y,
+                                int max_width, const char *text, int max_lines,
+                                gfx_color_t color);
+
 /* Word-wrapped text; returns the number of lines drawn (at most max_lines). */
 int gfx_draw_text_wrapped(gfx_canvas_t *canvas, int x, int y, int max_width,
                           const char *text, int scale, int max_lines,

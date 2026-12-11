@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "app_config.h"
 #include "battery.h"
@@ -9,6 +10,7 @@
 #include "epaper.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -24,15 +26,20 @@ static const char *TAG = "ui";
 #define UI_QUEUE_DEPTH   16
 #define UI_TASK_STACK    8192
 #define QR_MAX_VERSION   10
+#define IDLE_CHECK_US    (60LL * 1000 * 1000)
 
 #define TOP_BAR_H        31
+#define TOP_CATEGORY_X   30
+#define TOP_CATEGORY_W   68
+#define TOP_REC_X        104
+#define TOP_STATUS_RIGHT 169
 #define TODO_TOP         33
 #define TODO_ROW_H       33
 #define TODO_BULLET_X    8
 #define TODO_BULLET_SIZE 5
 #define TODO_TEXT_X      18
 #define TODO_TEXT_W      (BOARD_EPD_WIDTH - TODO_TEXT_X - 8)
-#define TODO_LINE_H      10
+#define TODO_LINE_H      11
 
 typedef enum {
     UI_EVENT_REFRESH = 0,
@@ -40,11 +47,13 @@ typedef enum {
     UI_EVENT_BOOT_LONG,
     UI_EVENT_PWR_SINGLE,
     UI_EVENT_PWR_DOUBLE,
+    UI_EVENT_PWR_TRIPLE,
     UI_EVENT_PWR_LONG,
     UI_EVENT_FACTORY_RESET,
     UI_EVENT_WIFI_CHANGED,
     UI_EVENT_NET_CHANGED,
     UI_EVENT_RECORDER_CHANGED,
+    UI_EVENT_IDLE_CHECK,
 } ui_event_type_t;
 
 typedef struct {
@@ -55,7 +64,6 @@ typedef enum {
     SCREEN_HOME = 0,
     SCREEN_MENU,
     SCREEN_SETTINGS,
-    SCREEN_POWERING_OFF,
     SCREEN_RESETTING,
 } screen_t;
 
@@ -66,6 +74,9 @@ static uint8_t s_framebuffer[EPD_FRAMEBUFFER_SIZE];
 static uint8_t s_last_framebuffer[EPD_FRAMEBUFFER_SIZE];
 static gfx_canvas_t s_canvas;
 static bool s_have_last;
+static bool s_first_paint;
+static bool s_poweroff_pending;
+static char s_view_category[APP_CONFIG_CATEGORY_LEN];
 
 static uint8_t s_qr[qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VERSION)];
 static uint8_t s_qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VERSION)];
@@ -145,11 +156,53 @@ static void present(bool force)
         return;
     }
 
+    if (!s_first_paint) {
+        s_first_paint = true;
+        ESP_LOGI(TAG, "first paint at %lld ms", esp_timer_get_time() / 1000);
+    }
+
     memcpy(s_last_framebuffer, s_framebuffer, sizeof(s_framebuffer));
     s_have_last = true;
 }
 
 /* ------------------------------------------------------------- home ------ */
+
+static const char *current_category_filter(char *buffer, size_t len)
+{
+    if (s_view_category[0] == '\0') {
+        return NULL;
+    }
+
+    app_config_t cfg;
+    app_config_get(&cfg);
+    for (uint8_t i = 0; i < cfg.category_count; i++) {
+        if (strcasecmp(cfg.categories[i], s_view_category) == 0) {
+            snprintf(buffer, len, "%s", cfg.categories[i]);
+            return buffer;
+        }
+    }
+
+    /* The selected category was removed from the settings page. */
+    s_view_category[0] = '\0';
+    return NULL;
+}
+
+static void draw_top_label(int x, int y, const char *text, int max_width)
+{
+    char buffer[APP_CONFIG_CATEGORY_LEN + 4];
+    snprintf(buffer, sizeof(buffer), "%s", text ? text : "");
+    if (gfx_text_width(buffer, 1) > max_width) {
+        size_t len = strlen(buffer);
+        while (len > 0 && gfx_text_width(buffer, 1) > max_width) {
+            buffer[--len] = '\0';
+        }
+        if (len > 2) {
+            buffer[len - 1] = '.';
+            buffer[len - 2] = '.';
+        }
+    }
+    gfx_draw_text(&s_canvas, x, y, buffer, 1, GFX_BLACK);
+}
 
 static void draw_home(void)
 {
@@ -160,15 +213,37 @@ static void draw_home(void)
     net_status_t net;
     net_client_get_status(&net);
 
+    char category[APP_CONFIG_CATEGORY_LEN];
+    const char *filter = current_category_filter(category, sizeof(category));
+    draw_top_label(TOP_CATEGORY_X, 11, filter ? filter : "ALL",
+                   TOP_CATEGORY_W);
+
+    wifi_status_t wifi;
+    wifi_manager_get_status(&wifi);
+    bool offline = net.configured && !wifi.sta_connected;
+
+    const char *power_label = NULL;
+    if (s_poweroff_pending) {
+        power_label = "OFF";
+    } else if (offline) {
+        power_label = "OFFLINE";
+    }
+
     recorder_status_t rec;
     recorder_get_status(&rec);
     if (rec.recording) {
-        gfx_fill_circle(&s_canvas, 116, 15, 4, GFX_BLACK);
-        gfx_draw_text(&s_canvas, 123, 11, "REC", 1, GFX_BLACK);
+        gfx_fill_circle(&s_canvas, TOP_REC_X, 15, 3, GFX_BLACK);
+        gfx_draw_text(&s_canvas, TOP_REC_X + 6, 11, "REC", 1, GFX_BLACK);
     }
 
-    if (net_client_is_busy()) {
-        gfx_draw_hourglass(&s_canvas, 140, 9, 11, 14, GFX_BLACK);
+    if (!rec.recording && net_client_is_busy() && power_label == NULL) {
+        gfx_draw_hourglass(&s_canvas, TOP_REC_X, 9, 11, 14, GFX_BLACK);
+    }
+
+    if (power_label != NULL) {
+        int width = gfx_text_width(power_label, 1);
+        gfx_draw_text(&s_canvas, TOP_STATUS_RIGHT - width, 11, power_label, 1,
+                      GFX_BLACK);
     }
 
     battery_status_t battery;
@@ -181,7 +256,8 @@ static void draw_home(void)
     gfx_fill_rect(&s_canvas, 0, TOP_BAR_H, BOARD_EPD_WIDTH, 1, GFX_BLACK);
 
     net_todo_t todos[NET_TODO_MAX];
-    size_t count = net_client_get_todos(todos, NET_TODO_MAX);
+    size_t count = net_client_get_todos_by_category(filter, todos,
+                                                    NET_TODO_MAX);
 
     if (count > 0) {
         for (size_t i = 0; i < count; i++) {
@@ -192,8 +268,8 @@ static void draw_home(void)
                           TODO_BULLET_SIZE, TODO_BULLET_SIZE, GFX_BLACK);
 
             int max_lines = todo->due[0] != '\0' ? 2 : 3;
-            int lines = gfx_draw_text_wrapped(
-                &s_canvas, TODO_TEXT_X, row, TODO_TEXT_W, todo->name, 1,
+            int lines = gfx_draw_text_wrapped_10x10(
+                &s_canvas, TODO_TEXT_X, row, TODO_TEXT_W, todo->name,
                 max_lines, GFX_BLACK);
 
             if (todo->due[0] != '\0') {
@@ -207,10 +283,10 @@ static void draw_home(void)
     }
 
     const char *empty_text = NULL;
-    if (net.todo.empty) {
-        empty_text = "All clear";
-    } else if (!net.configured || !net.todo_ready) {
+    if (!net.configured || !net.todo_ready) {
         empty_text = "Not configured";
+    } else if (net.todo_have_data) {
+        empty_text = "All clear";
     } else if (!net.connected) {
         empty_text = "Offline";
     } else if (net.error[0] != '\0') {
@@ -298,14 +374,6 @@ static void draw_settings(void)
                  (unsigned)rec.queued);
     }
     gfx_draw_text_centered(&s_canvas, 181, footer, 1, GFX_BLACK);
-}
-
-static void draw_powering_off(void)
-{
-    gfx_clear(&s_canvas, GFX_WHITE);
-    gfx_draw_text_centered(&s_canvas, 74, "Power off", 3, GFX_BLACK);
-    gfx_fill_rect(&s_canvas, 44, 108, 112, 1, GFX_BLACK);
-    gfx_draw_text_centered(&s_canvas, 118, "press PWR to wake", 1, GFX_BLACK);
 }
 
 static void draw_resetting(void)
@@ -403,9 +471,6 @@ static void render_current(bool force)
     case SCREEN_SETTINGS:
         draw_settings();
         break;
-    case SCREEN_POWERING_OFF:
-        draw_powering_off();
-        break;
     case SCREEN_RESETTING:
         draw_resetting();
         break;
@@ -449,6 +514,37 @@ static void close_settings(void)
     wifi_manager_disable_ap();
 
     s_screen = SCREEN_HOME;
+    render_current(false);
+}
+
+static void cycle_category(void)
+{
+    app_config_t cfg;
+    app_config_get(&cfg);
+
+    int current = -1;
+    for (uint8_t i = 0; i < cfg.category_count; i++) {
+        if (s_view_category[0] != '\0' &&
+            strcasecmp(cfg.categories[i], s_view_category) == 0) {
+            current = (int)i;
+            break;
+        }
+    }
+
+    if (cfg.category_count == 0) {
+        s_view_category[0] = '\0';
+    } else if (current < 0) {
+        /* ALL -> first configured category. */
+        snprintf(s_view_category, sizeof(s_view_category), "%s",
+                 cfg.categories[0]);
+    } else if (current + 1 < (int)cfg.category_count) {
+        snprintf(s_view_category, sizeof(s_view_category), "%s",
+                 cfg.categories[current + 1]);
+    } else {
+        /* Last category wraps back to the all-categories view. */
+        s_view_category[0] = '\0';
+    }
+
     render_current(false);
 }
 
@@ -580,12 +676,53 @@ static void handle_factory_reset(void)
 
 static void handle_power_off(void)
 {
+    if (s_poweroff_pending || s_screen == SCREEN_RESETTING) {
+        return;
+    }
+
     web_server_stop();
-    s_screen = SCREEN_POWERING_OFF;
+
+    /* Keep the todo list on the panel and add a small OFF marker. The e-paper
+     * keeps this frame after the rails drop. */
+    s_poweroff_pending = true;
+    s_screen = SCREEN_HOME;
     render_current(true);
 
-    vTaskDelay(pdMS_TO_TICKS(800));
+    /* A manual power-off happens while PWR is still held. Waiting for release
+     * avoids a deep-sleep wake loop on USB and a re-power on battery. */
+    board_wait_buttons_released(10000);
+    vTaskDelay(pdMS_TO_TICKS(200));
     board_power_off();
+}
+
+static bool idle_power_off_due(void)
+{
+    app_config_t cfg;
+    app_config_get(&cfg);
+    if (cfg.idle_power_off_min == 0) {
+        return false;
+    }
+
+    /* Never cut power in the middle of a recording. Keep the idle clock fresh
+     * so the timeout starts again when the recording ends. */
+    recorder_status_t rec;
+    recorder_get_status(&rec);
+    if (rec.recording) {
+        board_note_activity();
+        return false;
+    }
+
+    if (s_screen == SCREEN_RESETTING) {
+        return false;
+    }
+
+    return board_idle_seconds() >= (uint32_t)cfg.idle_power_off_min * 60U;
+}
+
+static void idle_timer_cb(void *arg)
+{
+    (void)arg;
+    post_event(UI_EVENT_IDLE_CHECK);
 }
 
 /* --------------------------------------------------------------- task ----- */
@@ -642,6 +779,14 @@ static void ui_task(void *arg)
 
         case UI_EVENT_PWR_DOUBLE:
             if (s_screen == SCREEN_HOME) {
+                cycle_category();
+            } else if (s_screen == SCREEN_SETTINGS) {
+                close_settings();
+            }
+            break;
+
+        case UI_EVENT_PWR_TRIPLE:
+            if (s_screen == SCREEN_HOME) {
                 recorder_status_t rec;
                 recorder_get_status(&rec);
                 if (rec.recording) {
@@ -680,6 +825,12 @@ static void ui_task(void *arg)
             }
             break;
 
+        case UI_EVENT_IDLE_CHECK:
+            if (idle_power_off_due()) {
+                handle_power_off();
+            }
+            break;
+
         default:
             break;
         }
@@ -702,6 +853,9 @@ static void on_board_event(board_event_t event)
         break;
     case BOARD_EVENT_PWR_DOUBLE:
         post_event(UI_EVENT_PWR_DOUBLE);
+        break;
+    case BOARD_EVENT_PWR_TRIPLE:
+        post_event(UI_EVENT_PWR_TRIPLE);
         break;
     case BOARD_EVENT_PWR_LONG:
         post_event(UI_EVENT_PWR_LONG);
@@ -747,6 +901,17 @@ esp_err_t ui_start(void)
     esp_err_t err = board_buttons_start(on_board_event);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "buttons unavailable: %s", esp_err_to_name(err));
+    }
+
+    const esp_timer_create_args_t idle_args = {
+        .callback = idle_timer_cb,
+        .name = "ui_idle",
+    };
+    esp_timer_handle_t idle_timer;
+    if (esp_timer_create(&idle_args, &idle_timer) == ESP_OK) {
+        esp_timer_start_periodic(idle_timer, IDLE_CHECK_US);
+    } else {
+        ESP_LOGW(TAG, "idle timer unavailable");
     }
 
     /* First paint happens immediately; the boot-time API check redraws it. */

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "app_config.h"
 #include "cJSON.h"
@@ -15,13 +16,21 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "recorder.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "net";
 
+/* Tailscale Funnel uses Let's Encrypt. Pinning the current Let's Encrypt roots
+ * for *.ts.net lets mbedTLS stop at Root YE instead of walking through the
+ * server's cross-signed X2/X1 chain, which needs an RSA verify and extra heap
+ * during the handshake. Other HTTPS hosts still use the full CA bundle. */
+extern const char tailnet_ca_pem_start[] asm("_binary_tailnet_ca_pem_start");
+extern const char tailnet_ca_pem_end[] asm("_binary_tailnet_ca_pem_end");
+
 #define HTTP_TIMEOUT_MS   15000
-#define BODY_BUF_SIZE     12288
+#define BODY_BUF_SIZE     32768
 #define MAX_OUTSTANDING   8
 
 /* Background work is intentionally slow to save battery. Actions such as a
@@ -31,6 +40,42 @@ static const char *TAG = "net";
 #define FORCE_POLL_MIN_MS 3000
 #define POLL_TIMER_US     (5LL * 60 * 1000 * 1000)
 #define MULTIPART_BOUNDARY "dexboundary7MA4YWxkTrZu0gW"
+
+_Static_assert(NET_TODO_CATEGORY_SLOTS >= APP_CONFIG_CATEGORY_MAX,
+               "todo category slots must cover the configurable categories");
+
+/* Durable copy of the last successfully fetched todo list. It lets the home
+ * screen keep showing the last known list while offline and while powered off. */
+#define TODO_NVS_NAMESPACE "dextodo"
+#define TODO_NVS_KEY       "todos"
+#define TODO_CACHE_MAGIC   0x31544454u /* "TDT1" */
+#define TODO_CACHE_VERSION 5
+
+/* The panel can show about 60 characters in three lines, so a 64-byte slot is
+ * plenty. Keeping the cache smaller also leaves room for the old and new blob
+ * to coexist while NVS replaces them. Every list is capped at five rows. */
+#define TODO_CACHE_NAME_MAX 64
+#define TODO_CACHE_DUE_MAX  16
+
+typedef struct {
+    char name[TODO_CACHE_NAME_MAX];
+    char due[TODO_CACHE_DUE_MAX];
+    char category[NET_TODO_CATEGORY_MAX];
+    uint8_t done;
+} todo_cache_item_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t all_count;
+    uint8_t category_count;
+    uint8_t have_data;
+    uint8_t category_counts[NET_TODO_CATEGORY_SLOTS];
+    uint8_t reserved[2];
+    char category_names[NET_TODO_CATEGORY_SLOTS][NET_TODO_CATEGORY_MAX];
+    todo_cache_item_t all_items[NET_TODO_MAX];
+    todo_cache_item_t category_items[NET_TODO_CATEGORY_SLOTS][NET_TODO_MAX];
+} todo_cache_t;
 
 typedef enum {
     MSG_REFRESH = 0,
@@ -51,9 +96,13 @@ typedef struct {
 } outstanding_t;
 
 typedef struct {
-    net_todo_t todo;
-    net_todo_t todos[NET_TODO_MAX];
-    uint8_t todo_count;
+    net_todo_t all[NET_TODO_MAX];
+    uint8_t all_count;
+    net_todo_t category[NET_TODO_CATEGORY_SLOTS][NET_TODO_MAX];
+    uint8_t category_counts[NET_TODO_CATEGORY_SLOTS];
+    char category_names[NET_TODO_CATEGORY_SLOTS][NET_TODO_CATEGORY_MAX];
+    uint8_t category_total;
+    bool todo_have_data;
     char message[NET_STATUS_MAX];
     char error[NET_ERROR_MAX];
     uint32_t outstanding;
@@ -67,14 +116,28 @@ static volatile bool s_inflight;
 static volatile uint32_t s_outstanding;
 
 static net_todo_t s_todo;
-static net_todo_t s_todos[NET_TODO_MAX];
-static uint8_t s_todo_count;
+static net_todo_t s_all_todos[NET_TODO_ALL_MAX];
+static uint8_t s_all_count;
+static net_todo_t s_category_todos[NET_TODO_CATEGORY_SLOTS][NET_TODO_MAX];
+static uint8_t s_category_counts[NET_TODO_CATEGORY_SLOTS];
+static char s_category_names[NET_TODO_CATEGORY_SLOTS][NET_TODO_CATEGORY_MAX];
+static uint8_t s_category_total;
+static net_todo_t s_all_fetch[NET_TODO_ALL_MAX];
+static net_todo_t s_category_fetch[NET_TODO_MAX];
+static net_todo_t s_next_category_todos[NET_TODO_CATEGORY_SLOTS][NET_TODO_MAX];
+static uint8_t s_next_category_counts[NET_TODO_CATEGORY_SLOTS];
+static bool s_have_data;
 static char s_message[NET_STATUS_MAX];
 static char s_error[NET_ERROR_MAX];
 static int64_t s_last_poll_ms;
 static int64_t s_last_fetch_ms;
 static outstanding_t s_slots[MAX_OUTSTANDING];
-static char *s_body;
+/* Kept out of the heap so the TLS handshake always has a large contiguous
+ * block available for its own buffers and certificate verification. */
+static char s_body[BODY_BUF_SIZE];
+static todo_cache_t s_todo_cache;
+static net_snapshot_t s_snapshot_before;
+static net_snapshot_t s_snapshot_after;
 
 static void notify(void)
 {
@@ -92,9 +155,17 @@ static void take_snapshot(net_snapshot_t *snapshot)
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
-    snapshot->todo = s_todo;
-    memcpy(snapshot->todos, s_todos, sizeof(snapshot->todos));
-    snapshot->todo_count = s_todo_count;
+    uint8_t all_count = s_all_count > NET_TODO_MAX ? NET_TODO_MAX : s_all_count;
+    snapshot->all_count = all_count;
+    memcpy(snapshot->all, s_all_todos, (size_t)all_count * sizeof(net_todo_t));
+    snapshot->category_total = s_category_total;
+    memcpy(snapshot->category_counts, s_category_counts,
+           sizeof(snapshot->category_counts));
+    memcpy(snapshot->category_names, s_category_names,
+           sizeof(snapshot->category_names));
+    memcpy(snapshot->category, s_category_todos,
+           sizeof(snapshot->category));
+    snapshot->todo_have_data = s_have_data;
     snprintf(snapshot->message, sizeof(snapshot->message), "%s", s_message);
     snprintf(snapshot->error, sizeof(snapshot->error), "%s", s_error);
     snapshot->outstanding = s_outstanding;
@@ -151,6 +222,31 @@ static void build_auth(const app_config_t *cfg, bool dynamic, char *out,
     }
 }
 
+static bool url_is_tailnet(const char *url)
+{
+    const char *host = strstr(url, "://");
+    if (host == NULL) {
+        return false;
+    }
+    host += 3;
+
+    size_t host_len = strcspn(host, "/:?#");
+    static const char suffix[] = ".ts.net";
+    size_t suffix_len = sizeof(suffix) - 1;
+    return host_len > suffix_len &&
+           strncasecmp(host + host_len - suffix_len, suffix, suffix_len) == 0;
+}
+
+static void apply_tls_config(esp_http_client_config_t *cfg, const char *url)
+{
+    if (url_is_tailnet(url)) {
+        cfg->cert_pem = tailnet_ca_pem_start;
+        cfg->cert_len = (size_t)(tailnet_ca_pem_end - tailnet_ca_pem_start);
+    } else {
+        cfg->crt_bundle_attach = esp_crt_bundle_attach;
+    }
+}
+
 /*
  * Read the whole response into s_body (bounded). Status snapshots include the
  * flow steps, so a single fixed-size read could truncate valid JSON.
@@ -183,8 +279,8 @@ static esp_err_t http_get(const char *url, const char *auth, int *status)
         .timeout_ms = HTTP_TIMEOUT_MS,
         .buffer_size = 1024,
         .buffer_size_tx = 512,
-        .crt_bundle_attach = esp_crt_bundle_attach,
     };
+    apply_tls_config(&cfg, url);
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == NULL) {
@@ -299,7 +395,7 @@ static bool is_terminal(const char *status)
 static void poll_one(int index, const app_config_t *cfg)
 {
     char url[512];
-    if (!format_string(url, sizeof(url), "%s/api/hooks/%s/requests/%s",
+    if (!format_string(url, sizeof(url), "%s/hooks/%s/requests/%s",
                        cfg->server_url, cfg->dynamic_slug, s_slots[index].id)) {
         ESP_LOGW(TAG, "status URL too long");
         return;
@@ -416,7 +512,7 @@ static esp_err_t post_recording(recorder_item_t *item, const app_config_t *cfg,
     request_id[0] = '\0';
 
     char url[512];
-    if (!format_string(url, sizeof(url), "%s/api/hooks/%s", cfg->server_url,
+    if (!format_string(url, sizeof(url), "%s/hooks/%s", cfg->server_url,
                        cfg->dynamic_slug)) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -453,8 +549,8 @@ static esp_err_t post_recording(recorder_item_t *item, const app_config_t *cfg,
         .timeout_ms = 30000,
         .buffer_size = 2048,
         .buffer_size_tx = 4096,
-        .crt_bundle_attach = esp_crt_bundle_attach,
     };
+    apply_tls_config(&http_cfg, url);
 
     esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
     if (client == NULL) {
@@ -638,6 +734,7 @@ static void parse_todo_item(cJSON *item, net_todo_t *todo)
     cJSON *desc = cJSON_GetObjectItemCaseSensitive(item, "description");
     cJSON *due = cJSON_GetObjectItemCaseSensitive(item, "doByDate");
     cJSON *done = cJSON_GetObjectItemCaseSensitive(item, "done");
+    cJSON *category = cJSON_GetObjectItemCaseSensitive(item, "category");
 
     todo->valid = true;
     if (cJSON_IsNumber(id)) {
@@ -657,22 +754,264 @@ static void parse_todo_item(cJSON *item, net_todo_t *todo)
     if (cJSON_IsString(due)) {
         snprintf(todo->due, sizeof(todo->due), "%s", due->valuestring);
     }
+    if (cJSON_IsString(category)) {
+        snprintf(todo->category, sizeof(todo->category), "%s",
+                 category->valuestring);
+    } else if (cJSON_IsObject(category)) {
+        cJSON *cat_name = cJSON_GetObjectItemCaseSensitive(category, "name");
+        if (cJSON_IsString(cat_name)) {
+            snprintf(todo->category, sizeof(todo->category), "%s",
+                     cat_name->valuestring);
+        }
+    }
     todo->done = cJSON_IsTrue(done);
 }
 
-static bool fetch_todo(const app_config_t *cfg)
+static void copy_cache_field(char *dst, size_t dst_len, const char *src)
 {
-    if (!app_config_todo_ready(cfg)) {
-        return false;
+    size_t len = strnlen(src, dst_len);
+    if (len >= dst_len) {
+        len = dst_len - 1;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static void cache_item_to_todo(net_todo_t *todo,
+                               const todo_cache_item_t *item)
+{
+    memset(todo, 0, sizeof(*todo));
+    todo->valid = true;
+    copy_cache_field(todo->name, sizeof(todo->name), item->name);
+    copy_cache_field(todo->due, sizeof(todo->due), item->due);
+    copy_cache_field(todo->category, sizeof(todo->category), item->category);
+    todo->done = item->done != 0;
+}
+
+static void todo_to_cache_item(todo_cache_item_t *item,
+                               const net_todo_t *todo)
+{
+    memset(item, 0, sizeof(*item));
+    memcpy(item->name, todo->name, sizeof(item->name));
+    memcpy(item->due, todo->due, sizeof(item->due));
+    memcpy(item->category, todo->category, sizeof(item->category));
+    item->name[sizeof(item->name) - 1] = '\0';
+    item->due[sizeof(item->due) - 1] = '\0';
+    item->category[sizeof(item->category) - 1] = '\0';
+    item->done = todo->done ? 1 : 0;
+}
+
+static void load_cached_todos(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(TODO_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        ESP_LOGI(TAG, "no cached todo list yet");
+        return;
     }
 
-    char url[512];
-    if (!format_string(
-            url, sizeof(url),
-            "%s/api/v1/todos?done=false&limit=%d&includeArchived=false",
-            cfg->server_url, NET_TODO_MAX)) {
-        ESP_LOGW(TAG, "todo URL too long");
+    memset(&s_todo_cache, 0, sizeof(s_todo_cache));
+    size_t len = sizeof(s_todo_cache);
+    esp_err_t err = nvs_get_blob(handle, TODO_NVS_KEY, &s_todo_cache, &len);
+    nvs_close(handle);
+
+    if (err != ESP_OK || len != sizeof(s_todo_cache) ||
+        s_todo_cache.magic != TODO_CACHE_MAGIC ||
+        s_todo_cache.version != TODO_CACHE_VERSION || !s_todo_cache.have_data) {
+        ESP_LOGI(TAG, "cached todo list unavailable (%s)",
+                 err == ESP_OK ? "old version" : esp_err_to_name(err));
+        return;
+    }
+
+    uint8_t all_count = s_todo_cache.all_count;
+    if (all_count > NET_TODO_MAX) {
+        all_count = NET_TODO_MAX;
+    }
+
+    memset(s_all_todos, 0, sizeof(s_all_todos));
+    for (uint8_t i = 0; i < all_count; i++) {
+        cache_item_to_todo(&s_all_todos[i], &s_todo_cache.all_items[i]);
+    }
+    s_all_count = all_count;
+
+    memset(s_category_todos, 0, sizeof(s_category_todos));
+    memset(s_category_counts, 0, sizeof(s_category_counts));
+    memset(s_category_names, 0, sizeof(s_category_names));
+
+    uint8_t total = s_todo_cache.category_count;
+    if (total > NET_TODO_CATEGORY_SLOTS) {
+        total = NET_TODO_CATEGORY_SLOTS;
+    }
+
+    uint8_t stored = 0;
+    for (uint8_t i = 0; i < total; i++) {
+        char name[NET_TODO_CATEGORY_MAX];
+        copy_cache_field(name, sizeof(name), s_todo_cache.category_names[i]);
+        if (name[0] == '\0') {
+            continue;
+        }
+
+        uint8_t count = s_todo_cache.category_counts[i];
+        if (count > NET_TODO_MAX) {
+            count = NET_TODO_MAX;
+        }
+
+        snprintf(s_category_names[stored], sizeof(s_category_names[stored]),
+                 "%s", name);
+        s_category_counts[stored] = count;
+        for (uint8_t j = 0; j < count; j++) {
+            cache_item_to_todo(&s_category_todos[stored][j],
+                               &s_todo_cache.category_items[i][j]);
+        }
+        stored++;
+    }
+    s_category_total = stored;
+
+    s_have_data = true;
+    if (all_count > 0) {
+        s_todo = s_all_todos[0];
+        s_todo.empty = false;
+    } else {
+        memset(&s_todo, 0, sizeof(s_todo));
+        s_todo.empty = true;
+        snprintf(s_todo.name, sizeof(s_todo.name), "All clear");
+    }
+
+    ESP_LOGI(TAG, "restored %u cached todo(s), %u category list(s)",
+             (unsigned)all_count, (unsigned)stored);
+}
+
+static void save_cached_todos(void)
+{
+    memset(&s_todo_cache, 0, sizeof(s_todo_cache));
+    s_todo_cache.magic = TODO_CACHE_MAGIC;
+    s_todo_cache.version = TODO_CACHE_VERSION;
+    s_todo_cache.have_data = 1;
+
+    uint8_t all_count = s_all_count > NET_TODO_MAX ? NET_TODO_MAX : s_all_count;
+    s_todo_cache.all_count = all_count;
+    for (uint8_t i = 0; i < all_count; i++) {
+        todo_to_cache_item(&s_todo_cache.all_items[i], &s_all_todos[i]);
+    }
+
+    uint8_t total = s_category_total;
+    if (total > NET_TODO_CATEGORY_SLOTS) {
+        total = NET_TODO_CATEGORY_SLOTS;
+    }
+    s_todo_cache.category_count = total;
+    for (uint8_t i = 0; i < total; i++) {
+        snprintf(s_todo_cache.category_names[i],
+                 sizeof(s_todo_cache.category_names[i]), "%s",
+                 s_category_names[i]);
+        uint8_t count = s_category_counts[i];
+        if (count > NET_TODO_MAX) {
+            count = NET_TODO_MAX;
+        }
+        s_todo_cache.category_counts[i] = count;
+        for (uint8_t j = 0; j < count; j++) {
+            todo_to_cache_item(&s_todo_cache.category_items[i][j],
+                               &s_category_todos[i][j]);
+        }
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(TODO_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, TODO_NVS_KEY, &s_todo_cache,
+                           sizeof(s_todo_cache));
+
+        /* Replacing a blob needs space for both the old and the new copy. On a
+         * small NVS partition that can fail even when the new blob alone would
+         * fit. The cache is only a convenience, so drop the old copy and write
+         * the new one instead of leaving the cache stuck at an old version. */
+        if (err == ESP_ERR_NVS_NOT_ENOUGH_SPACE) {
+            ESP_LOGW(TAG, "todo cache full; replacing the old copy");
+            esp_err_t erase_err = nvs_erase_key(handle, TODO_NVS_KEY);
+            if (erase_err == ESP_ERR_NVS_NOT_FOUND) {
+                erase_err = ESP_OK;
+            }
+            if (erase_err == ESP_OK) {
+                erase_err = nvs_commit(handle);
+            }
+            if (erase_err == ESP_OK) {
+                err = nvs_set_blob(handle, TODO_NVS_KEY, &s_todo_cache,
+                                   sizeof(s_todo_cache));
+            } else {
+                err = erase_err;
+            }
+        }
+
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "could not persist todo cache: %s", esp_err_to_name(err));
+    }
+}
+
+static bool url_encode(char *dst, size_t len, const char *src)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t pos = 0;
+
+    for (const unsigned char *p = (const unsigned char *)src; *p != '\0'; p++) {
+        unsigned char c = *p;
+        bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                    c == '.' || c == '~';
+        if (safe) {
+            if (pos + 1 >= len) {
+                return false;
+            }
+            dst[pos++] = (char)c;
+        } else {
+            if (pos + 3 >= len) {
+                return false;
+            }
+            dst[pos++] = '%';
+            dst[pos++] = hex[c >> 4];
+            dst[pos++] = hex[c & 0x0F];
+        }
+    }
+
+    if (pos >= len) {
         return false;
+    }
+    dst[pos] = '\0';
+    return true;
+}
+
+static bool build_todo_url(char *url, size_t len, const app_config_t *cfg,
+                           const char *category)
+{
+    if (category == NULL || category[0] == '\0') {
+        return format_string(
+            url, len,
+            "%s/v1/todos?done=false&limit=%d&includeArchived=false",
+            cfg->server_url, NET_TODO_ALL_MAX);
+    }
+
+    char encoded[(NET_TODO_CATEGORY_MAX - 1) * 3 + 1];
+    if (!url_encode(encoded, sizeof(encoded), category)) {
+        return false;
+    }
+    return format_string(
+        url, len,
+        "%s/v1/todos?done=false&limit=%d&includeArchived=false&category=%s",
+        cfg->server_url, NET_TODO_MAX, encoded);
+}
+
+/* Returns the number of parsed items, or -1 on a failed request/parse. */
+static int fetch_todo_list(const app_config_t *cfg, const char *category,
+                           net_todo_t *out, uint8_t max)
+{
+    char url[512];
+    if (!build_todo_url(url, sizeof(url), cfg, category)) {
+        ESP_LOGW(TAG, "todo URL too long for %s",
+                 category ? category : "all categories");
+        return -1;
     }
 
     char auth[APP_CONFIG_KEY_MAX + 8];
@@ -681,50 +1020,153 @@ static bool fetch_todo(const app_config_t *cfg)
     int status = 0;
     esp_err_t err = http_get(url, auth, &status);
     if (err != ESP_OK || status != 200) {
-        ESP_LOGW(TAG, "todo fetch failed (%s, HTTP %d)", esp_err_to_name(err),
-                 status);
-        return false;
+        ESP_LOGW(TAG, "todo fetch for %s failed (%s, HTTP %d)",
+                 category ? category : "all categories",
+                 esp_err_to_name(err), status);
+        return -1;
     }
 
     cJSON *root = cJSON_Parse(s_body);
     if (root == NULL) {
-        return false;
+        return -1;
     }
 
     cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
-    net_todo_t todos[NET_TODO_MAX];
-    memset(todos, 0, sizeof(todos));
+    memset(out, 0, (size_t)max * sizeof(*out));
     uint8_t count = 0;
 
     if (cJSON_IsArray(items)) {
         cJSON *item = NULL;
         cJSON_ArrayForEach(item, items) {
-            if (count >= NET_TODO_MAX) {
+            if (count >= max) {
                 break;
             }
-            parse_todo_item(item, &todos[count]);
+            parse_todo_item(item, &out[count]);
             count++;
         }
     }
 
+    cJSON_Delete(root);
+    return count;
+}
+
+static int find_cached_category(const char *name)
+{
+    for (uint8_t i = 0; i < s_category_total; i++) {
+        if (strcasecmp(s_category_names[i], name) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static bool todo_lists_equal(const net_todo_t *a, uint8_t a_count,
+                             const net_todo_t *b, uint8_t b_count)
+{
+    if (a_count != b_count) {
+        return false;
+    }
+    if (b_count == 0) {
+        return true;
+    }
+    return memcmp(a, b, (size_t)b_count * sizeof(net_todo_t)) == 0;
+}
+
+static bool fetch_todo(const app_config_t *cfg)
+{
+    if (!app_config_todo_ready(cfg)) {
+        return false;
+    }
+
+    int all_count = fetch_todo_list(cfg, NULL, s_all_fetch, NET_TODO_ALL_MAX);
+    if (all_count < 0) {
+        return false;
+    }
+
+    uint8_t next_total = cfg->category_count;
+    if (next_total > NET_TODO_CATEGORY_SLOTS) {
+        next_total = NET_TODO_CATEGORY_SLOTS;
+    }
+
+    memset(s_next_category_todos, 0, sizeof(s_next_category_todos));
+    memset(s_next_category_counts, 0, sizeof(s_next_category_counts));
+
+    /* Fetch every configured category explicitly. A failed category request
+     * keeps that category's previous rows instead of clearing them. */
+    for (uint8_t i = 0; i < next_total; i++) {
+        int cat_count = fetch_todo_list(cfg, cfg->categories[i],
+                                        s_category_fetch, NET_TODO_MAX);
+        if (cat_count >= 0) {
+            memcpy(s_next_category_todos[i], s_category_fetch,
+                   (size_t)cat_count * sizeof(net_todo_t));
+            s_next_category_counts[i] = (uint8_t)cat_count;
+        } else {
+            int old = find_cached_category(cfg->categories[i]);
+            if (old >= 0) {
+                memcpy(s_next_category_todos[i], s_category_todos[old],
+                       sizeof(s_next_category_todos[i]));
+                s_next_category_counts[i] = s_category_counts[old];
+            }
+        }
+    }
+
     net_todo_t first = {0};
-    if (count > 0) {
-        first = todos[0];
+    if (all_count > 0) {
+        first = s_all_fetch[0];
     } else {
         first.empty = true;
         snprintf(first.name, sizeof(first.name), "All clear");
     }
 
-    cJSON_Delete(root);
+    bool changed = false;
+    bool first_fetch = !s_have_data;
 
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
+
+    uint8_t old_visible = s_all_count > NET_TODO_MAX ? NET_TODO_MAX : s_all_count;
+    uint8_t new_visible = all_count > NET_TODO_MAX ? NET_TODO_MAX
+                                                   : (uint8_t)all_count;
+    changed = !s_have_data || old_visible != new_visible ||
+              memcmp(s_all_todos, s_all_fetch,
+                     (size_t)new_visible * sizeof(net_todo_t)) != 0 ||
+              s_category_total != next_total;
+    for (uint8_t i = 0; !changed && i < next_total; i++) {
+        if (strcasecmp(s_category_names[i], cfg->categories[i]) != 0 ||
+            !todo_lists_equal(s_category_todos[i], s_category_counts[i],
+                              s_next_category_todos[i],
+                              s_next_category_counts[i])) {
+            changed = true;
+        }
+    }
+
+    memset(s_all_todos, 0, sizeof(s_all_todos));
+    memcpy(s_all_todos, s_all_fetch, (size_t)all_count * sizeof(net_todo_t));
+    s_all_count = (uint8_t)all_count;
+    memcpy(s_category_todos, s_next_category_todos,
+           sizeof(s_category_todos));
+    memcpy(s_category_counts, s_next_category_counts,
+           sizeof(s_category_counts));
+    memset(s_category_names, 0, sizeof(s_category_names));
+    for (uint8_t i = 0; i < next_total; i++) {
+        snprintf(s_category_names[i], sizeof(s_category_names[i]), "%s",
+                 cfg->categories[i]);
+    }
+    s_category_total = next_total;
     s_todo = first;
-    memcpy(s_todos, todos, sizeof(s_todos));
-    s_todo_count = count;
+    s_have_data = true;
+
     if (s_lock) {
         xSemaphoreGive(s_lock);
+    }
+
+    if (changed) {
+        save_cached_todos();
+    }
+    if (first_fetch) {
+        ESP_LOGI(TAG, "first todo fetch at %lld ms",
+                 esp_timer_get_time() / 1000);
     }
     return true;
 }
@@ -779,9 +1221,9 @@ static void worker_task(void *arg)
             continue;
         }
 
-        net_snapshot_t before;
+        net_snapshot_t *before = &s_snapshot_before;
         if (msg.periodic) {
-            take_snapshot(&before);
+            take_snapshot(before);
         }
 
         s_inflight = true;
@@ -797,9 +1239,9 @@ static void worker_task(void *arg)
         if (!msg.periodic) {
             notify();
         } else {
-            net_snapshot_t after;
-            take_snapshot(&after);
-            if (memcmp(&before, &after, sizeof(before)) != 0) {
+            net_snapshot_t *after = &s_snapshot_after;
+            take_snapshot(after);
+            if (memcmp(before, after, sizeof(*before)) != 0) {
                 /* The periodic check actually changed something visible. */
                 notify();
             }
@@ -825,16 +1267,15 @@ static void poll_timer_cb(void *arg)
 
 esp_err_t net_client_init(void)
 {
-    s_body = malloc(BODY_BUF_SIZE);
-    if (s_body == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
     s_lock = xSemaphoreCreateMutex();
     s_queue = xQueueCreate(8, sizeof(net_msg_t));
     if (s_lock == NULL || s_queue == NULL) {
         return ESP_ERR_NO_MEM;
     }
+
+    /* Make the last known list available before the UI paints its first frame. */
+    ESP_LOGI(TAG, "loading cached todos");
+    load_cached_todos();
 
     if (xTaskCreate(worker_task, "net", 16384, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
@@ -870,26 +1311,65 @@ void net_client_kick(net_kick_reason_t reason)
     xQueueSend(s_queue, &msg, 0);
 }
 
-size_t net_client_get_todos(net_todo_t *out, size_t max)
+size_t net_client_get_todos_by_category(const char *category, net_todo_t *out,
+                                        size_t max)
 {
+    bool all = category == NULL || category[0] == '\0';
     size_t count = 0;
 
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
-    count = s_todo_count;
-    if (out != NULL && max > 0) {
+
+    if (all) {
+        count = s_all_count;
         if (count > max) {
             count = max;
         }
-        memcpy(out, s_todos, count * sizeof(*out));
-    } else if (out != NULL) {
-        count = 0;
+        if (out != NULL && count > 0) {
+            memcpy(out, s_all_todos, count * sizeof(*out));
+        }
+    } else {
+        int index = -1;
+        for (uint8_t i = 0; i < s_category_total; i++) {
+            if (strcasecmp(s_category_names[i], category) == 0) {
+                index = (int)i;
+                break;
+            }
+        }
+
+        if (index >= 0) {
+            count = s_category_counts[index];
+            if (count > max) {
+                count = max;
+            }
+            if (out != NULL && count > 0) {
+                memcpy(out, s_category_todos[index], count * sizeof(*out));
+            }
+        } else {
+            /* The category was added after the last fetch: fall back to the
+             * all-category snapshot until its own request completes. */
+            for (size_t i = 0; i < s_all_count && count < max; i++) {
+                if (strcasecmp(s_all_todos[i].category, category) != 0) {
+                    continue;
+                }
+                if (out != NULL) {
+                    out[count] = s_all_todos[i];
+                }
+                count++;
+            }
+        }
     }
+
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
     return count;
+}
+
+size_t net_client_get_todos(net_todo_t *out, size_t max)
+{
+    return net_client_get_todos_by_category(NULL, out, max);
 }
 
 bool net_client_is_busy(void)
@@ -921,7 +1401,8 @@ void net_client_get_status(net_status_t *out)
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
     out->todo = s_todo;
-    out->todo_count = s_todo_count;
+    out->todo_count = s_all_count;
+    out->todo_have_data = s_have_data;
     snprintf(out->message, sizeof(out->message), "%s", s_message);
     snprintf(out->error, sizeof(out->error), "%s", s_error);
     if (s_lock) {

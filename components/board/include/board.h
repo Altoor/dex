@@ -52,6 +52,7 @@ typedef enum {
     BOARD_EVENT_BOOT_LONG,
     BOARD_EVENT_PWR_SINGLE,
     BOARD_EVENT_PWR_DOUBLE,
+    BOARD_EVENT_PWR_TRIPLE,
     BOARD_EVENT_PWR_LONG,
     /* Both buttons held together for BOARD_FACTORY_RESET_HOLD_MS. */
     BOARD_EVENT_FACTORY_RESET,
@@ -76,7 +77,12 @@ void board_audio_power(bool on);
 void board_pa_enable(bool on);
 
 /* Start the debounced button poll task. Callback runs in that task's context. */
-esp_err_t board_buttons_start(board_event_cb_t callback);
+esp_err_t board_buttons_start(board_event_cb_t event_cb);
+
+/* Idle tracking: every button press and successful user action should refresh
+ * this. board_idle_seconds() wraps safely on the 32-bit second counter. */
+void board_note_activity(void);
+uint32_t board_idle_seconds(void);
 
 /*
  * Lower the battery power latch and enter deep sleep. On battery this cuts

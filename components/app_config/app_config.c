@@ -23,6 +23,9 @@ static const char *TAG = "cfg";
 #define NVS_LAST_RES  "last_res"
 #define NVS_LAST_ERR  "last_err"
 #define NVS_LAST_UPD  "last_upd"
+#define NVS_IDLE_OFF  "idle_off"
+#define NVS_CAT_COUNT "cat_n"
+#define NVS_CAT_PREFIX "cat_"
 
 #define DEFAULT_STATE "Voice note from dex"
 
@@ -47,10 +50,16 @@ static void normalise_url(char *url)
     }
 }
 
+static void category_key(char *out, size_t len, uint8_t index)
+{
+    snprintf(out, len, "%s%u", NVS_CAT_PREFIX, (unsigned)index);
+}
+
 static void set_defaults(void)
 {
     memset(&s_config, 0, sizeof(s_config));
     copy_str(s_config.state, sizeof(s_config.state), DEFAULT_STATE);
+    s_config.idle_power_off_min = APP_CONFIG_IDLE_OFF_DEFAULT_MIN;
 }
 
 static esp_err_t read_str(nvs_handle_t handle, const char *key, char *out,
@@ -82,6 +91,33 @@ static void load(void)
         copy_str(s_config.state, sizeof(s_config.state), DEFAULT_STATE);
     }
     normalise_url(s_config.server_url);
+    uint16_t idle_off = APP_CONFIG_IDLE_OFF_DEFAULT_MIN;
+    if (nvs_get_u16(handle, NVS_IDLE_OFF, &idle_off) == ESP_OK) {
+        s_config.idle_power_off_min = idle_off;
+    }
+    if (s_config.idle_power_off_min > APP_CONFIG_IDLE_OFF_MAX_MIN) {
+        s_config.idle_power_off_min = APP_CONFIG_IDLE_OFF_MAX_MIN;
+    }
+
+    uint8_t stored_categories = 0;
+    if (nvs_get_u8(handle, NVS_CAT_COUNT, &stored_categories) == ESP_OK) {
+        if (stored_categories > APP_CONFIG_CATEGORY_MAX) {
+            stored_categories = APP_CONFIG_CATEGORY_MAX;
+        }
+        uint8_t count = 0;
+        for (uint8_t i = 0; i < stored_categories; i++) {
+            char key[8];
+            char value[APP_CONFIG_CATEGORY_LEN] = "";
+            category_key(key, sizeof(key), i);
+            read_str(handle, key, value, sizeof(value));
+            if (value[0] != '\0') {
+                copy_str(s_config.categories[count],
+                         sizeof(s_config.categories[count]), value);
+                count++;
+            }
+        }
+        s_config.category_count = count;
+    }
 
     memset(&s_result, 0, sizeof(s_result));
     read_str(handle, NVS_LAST_RID, s_result.request_id, sizeof(s_result.request_id));
@@ -110,10 +146,12 @@ esp_err_t app_config_init(void)
     load();
     xSemaphoreGive(s_lock);
 
-    ESP_LOGI(TAG, "server=%s todo=%s hook=%s",
+    ESP_LOGI(TAG, "server=%s todo=%s hook=%s idle_off=%u min categories=%u",
              s_config.server_url[0] ? s_config.server_url : "(unset)",
              app_config_todo_ready(&s_config) ? "yes" : "no",
-             app_config_hook_ready(&s_config) ? "yes" : "no");
+             app_config_hook_ready(&s_config) ? "yes" : "no",
+             (unsigned)s_config.idle_power_off_min,
+             (unsigned)s_config.category_count);
     return ESP_OK;
 }
 
@@ -143,6 +181,15 @@ esp_err_t app_config_save(const app_config_t *cfg)
     if (clean.state[0] == '\0') {
         copy_str(clean.state, sizeof(clean.state), DEFAULT_STATE);
     }
+    if (clean.idle_power_off_min > APP_CONFIG_IDLE_OFF_MAX_MIN) {
+        clean.idle_power_off_min = APP_CONFIG_IDLE_OFF_MAX_MIN;
+    }
+    if (clean.category_count > APP_CONFIG_CATEGORY_MAX) {
+        clean.category_count = APP_CONFIG_CATEGORY_MAX;
+    }
+    for (uint8_t i = 0; i < clean.category_count; i++) {
+        clean.categories[i][APP_CONFIG_CATEGORY_LEN - 1] = '\0';
+    }
 
     nvs_handle_t handle;
     ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle), TAG,
@@ -159,6 +206,24 @@ esp_err_t app_config_save(const app_config_t *cfg)
     }
     if (err == ESP_OK) {
         err = nvs_set_str(handle, NVS_DYN_STATE, clean.state);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u16(handle, NVS_IDLE_OFF, clean.idle_power_off_min);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, NVS_CAT_COUNT, clean.category_count);
+    }
+    for (uint8_t i = 0; err == ESP_OK && i < clean.category_count; i++) {
+        char key[8];
+        category_key(key, sizeof(key), i);
+        err = nvs_set_str(handle, key, clean.categories[i]);
+    }
+    if (err == ESP_OK) {
+        for (uint8_t i = clean.category_count; i < APP_CONFIG_CATEGORY_MAX; i++) {
+            char key[8];
+            category_key(key, sizeof(key), i);
+            (void)nvs_erase_key(handle, key);
+        }
     }
     if (err == ESP_OK) {
         err = nvs_commit(handle);

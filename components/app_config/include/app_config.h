@@ -17,12 +17,23 @@
 #define APP_CONFIG_ID_MAX     48
 #define APP_CONFIG_STATUS_MAX 24
 
+/* Idle power-off timeout. 0 disables it. */
+#define APP_CONFIG_IDLE_OFF_DEFAULT_MIN 20
+#define APP_CONFIG_IDLE_OFF_MAX_MIN     1440
+
+/* Categories the home screen can cycle through with a PWR double click. */
+#define APP_CONFIG_CATEGORY_MAX 8
+#define APP_CONFIG_CATEGORY_LEN 32
+
 typedef struct {
     char server_url[APP_CONFIG_URL_MAX];
     char standard_key[APP_CONFIG_KEY_MAX];
     char dynamic_slug[APP_CONFIG_SLUG_MAX];
     char dynamic_key[APP_CONFIG_KEY_MAX];
     char state[APP_CONFIG_STATE_MAX];
+    uint16_t idle_power_off_min;
+    uint8_t category_count;
+    char categories[APP_CONFIG_CATEGORY_MAX][APP_CONFIG_CATEGORY_LEN];
 } app_config_t;
 
 typedef struct {

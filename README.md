@@ -2,16 +2,18 @@
 
 Firmware for the **Waveshare ESP32-S3-ePaper-1.54** (V1 and V2).
 
-The firmware is an always-on companion for the **Rolodex** backend: it shows up
+The firmware is a low-power companion for the **Rolodex** backend: it shows up
 to five open todos on a 200 × 200 e-paper screen, records voice notes with the
 BOOT button, posts them to a configurable dynamic API, and queues everything
 while offline. Power and e-paper refreshes are treated as scarce resources.
 
 ## What it does
 
-- Home screen shows up to five open todos from `GET /api/v1/todos` in a compact
-  list. Long titles wrap over up to three lines; a due date, when present, uses
-  the last line.
+- Home screen shows up to five open todos from `GET <server>/v1/todos` (where
+  `<server>` is the configured base URL, the part before `/v1` and `/hooks`) in
+  a compact list. Long titles
+  wrap over up to three lines; a due date, when present, uses the last line. The
+  top bar shows the selected category (or `ALL`).
 - **BOOT** tap starts a voice recording (max 60 s); another tap stops it and
   uploads it. **PWR** cancels a recording.
 - Recordings are queued and sent in the order they were made. Uploading the next
@@ -20,26 +22,36 @@ while offline. Power and e-paper refreshes are treated as scarce resources.
   a card they fall back to RAM (roughly 12 s of audio).
 - Files are deleted from the card/RAM once the upload has been accepted.
 - **PWR** single click runs all checks (API first), then redraws. **PWR** double
-  click toggles the QR/settings screen.
+  click cycles the home screen through the configured todo categories, and a
+  **PWR** triple click opens the QR/settings screen.
 - The firmware is button-only; the touch panel is not used. Complete todos from
   the Rolodex app or web UI.
 - Hold **BOOT for 4 seconds** to open the device menu. Short **BOOT** taps move
   to the next option and **PWR** selects it. The first option deletes all queued
   recordings (with a confirmation step); the last option returns home.
-- Settings page configures server URL, standard API key, dynamic API name,
-  dynamic API key, and the `state` string sent with each recording. It also
-  shows device status, battery, queue length, and the last dynamic API result.
-  The server URL may be a LAN address, a **Tailscale MagicDNS** name such as
-  `https://host.tailnet.ts.net`, or a tailnet `100.x.y.z` address. The last two
-  only work when the device's Wi-Fi network can resolve and route the tailnet
+- Settings page configures the server base URL (the part before `/v1/...` and
+  `/hooks/...`), standard API key, dynamic API name, dynamic API key, the
+  `state` string sent with each recording, the idle power-off timeout, and a
+  list of todo categories. It also shows device status, battery, queue length,
+  and the last dynamic API result. The URL may be a LAN address such as
+  `http://192.168.1.40:4000/api`, a **Tailscale MagicDNS** name such as
+  `https://host.tailnet.ts.net`, or a tailnet `100.x.y.z` address. The last
+  two only work when the device's Wi-Fi network can resolve and route the tailnet
   (see [Reaching a Tailscale-only service](#reaching-a-tailscale-only-service)).
 - The SoftAP, captive DNS and settings HTTP server run **only** while the
   QR/settings screen is visible.
 - Battery indicator in the top row while charging; battery voltage/percentage
   always shown on the settings page.
-- Hold **PWR for 3 s** to power off; hold it again while off to power on
-  (on battery the power latch cuts the board completely).
-- Hold **BOOT + PWR for 15 seconds** to erase all settings and reboot.
+- The last successfully fetched todo list is stored in NVS. When the device is
+  offline, or powered off, the list stays on the e-paper and the top bar shows
+  `OFFLINE` or `OFF` instead of replacing the list with a full-screen message.
+- After 20 minutes without a button press the device powers off. The timeout is
+  configurable in the settings page (0 = never). A PWR click wakes it; on a
+  battery a very short tap may not hold the power latch long enough for boot, so
+  hold it briefly until the screen starts updating.
+- Hold **PWR for 3 s** to power off immediately (on battery the power latch cuts
+  the board completely). Hold **BOOT + PWR for 15 seconds** to erase all
+  settings and reboot.
 
 See [plan.md](plan.md) for the design and roadmap, and [AUDIT.md](AUDIT.md) for
 the security and SOLID audit.
@@ -62,14 +74,14 @@ across resets and power loss, and holds the full 60-second recordings.
 | EPD_CS | 11 |
 | EPD_SCK | 12 |
 | EPD_MOSI | 13 |
-| PWR button | 18 |
+| PWR button (BAT_KEY) | 18 |
 | BOOT button | 0 |
 | Codec I²C (ES8311) | 0x18 on SDA 47 / SCL 48 |
 | I²S MCLK / BCLK / WS / DIN | 14 / 15 / 38 / 16 |
 | Audio power / PA | 42 (active low) / 46 |
 | microSD CLK / CMD / D0 | 39 / 41 / 40 (1-bit SDMMC) |
 | Battery ADC | 4 (200K/200K divider) |
-| Power latch | 17 (held high) |
+| Power latch (BAT_Control) | 17 (held high) |
 
 
 ## Build
@@ -106,7 +118,7 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
 
 1. Power on. The screen shows the open todo list, or a setup message if the
    device has no Rolodex settings yet.
-2. Double-click **PWR** to open the settings screen with a QR code.
+2. Triple-click **PWR** to open the settings screen with a QR code.
 3. If the device has no Wi-Fi yet, join the open **`dex-XXXX`** network shown on
    the screen. The captive portal usually opens the settings page; otherwise
    scan the QR code or browse to **http://192.168.4.1/**.
@@ -114,11 +126,18 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
    reboot: the device keeps the settings page open and starts joining the
    network in the background. You can save more networks (for example home,
    work, and a phone hotspot) from the same page.
-5. On the same settings page, fill in the **Rolodex** section: server URL (for
-   example `http://192.168.1.40:4000`), standard API key, dynamic API name
-   (slug), dynamic API key, and the state string. Save.
-6. Close the settings screen (double-click **PWR**). The device fetches up to
-   five open todos and shows them on the home screen.
+5. On the same settings page, fill in the **Rolodex** section: server base URL
+   (for a LAN service usually `http://192.168.1.40:4000/api`; for a Funnel that
+   serves `/v1` and `/hooks` at the root, just `https://host.tailnet.ts.net`),
+   standard API key, dynamic API name (slug), dynamic API key, the state string,
+   the idle power-off timeout (default 20 minutes; 0 = never), and any todo
+   categories you want to switch between (up to 8; an empty list shows all
+   categories). Save. The device appends `/v1/...` or `/hooks/...` itself.
+6. Close the settings screen (single-click **PWR**). The device fetches the
+   all-category list (up to 25 todos) and one list for each configured category
+   (up to five each), shows the first five rows of the selected view, and caches
+   both list types for offline category switching. Double-click **PWR** to
+   advance through the categories; the last one wraps back to `ALL`.
 7. Tap **BOOT** to record, tap it again to stop and upload. Complete todos from
    the Rolodex app or web UI.
 8. Single-click **PWR** to run a manual refresh (drains the queue, polls pending
@@ -130,6 +149,26 @@ sudo apt install libusb-1.0-0   # Debian/Ubuntu
    The menu is unavailable while a recording is in progress; stop it first.
 10. To wipe everything, hold **BOOT + PWR together for 15 seconds**. The screen
     shows a factory-reset message and the device reboots.
+11. After the idle timeout, the screen keeps the todo list with a small `OFF`
+    marker and the device powers down. Click **PWR** to wake it. While awake but
+    disconnected, the list stays visible with `OFFLINE` in the top bar. Hold
+    **PWR for 3 seconds** to power off immediately.
+
+### Todo categories
+
+The settings page lets you add up to eight category names. Matching follows the
+Rolodex API and is case-insensitive. The home screen starts with `ALL`, which
+omits the `category` filter; each PWR double click selects the next configured
+category, then wraps back to `ALL`. The e-paper shows only the selected
+category's open todos (up to five). Each refresh makes one all-category request
+plus one request per configured category. The device appends `/v1/todos` to the
+configured base URL and adds an URL-encoded `category=<name>` parameter; with the
+example base this is
+`http://192.168.1.40:4000/api/v1/todos?done=false&limit=5&includeArchived=false&category=home`.
+Each category list is trimmed to the five rows the panel can show. The
+all-category list and each category's fetched rows are stored separately in NVS,
+so switching categories still works after a reboot, a power-off, or while
+offline.
 
 ### Multiple Wi-Fi networks
 
@@ -150,12 +189,49 @@ Wi-Fi connections, and settings-page actions kick an immediate check instead.
 The settings page also refreshes its own status on focus or every five minutes,
 not every few seconds. A background refresh that finds no change does not wake
 the display; the e-paper is only refreshed when what it shows actually changes.
+System dynamic frequency scaling and automatic light sleep are disabled on
+purpose: ESP-IDF's PM idle ISR hook can deadlock with a flash erase (such as an
+NVS cache or settings write) on the other core. The CPU stays at the default
+160 MHz; Wi-Fi modem sleep still handles radio power separately.
+
+The todo list returned by the last successful fetch is also written to NVS, and
+only when it changes, so it survives a power-off and a dead battery. The cache
+holds five all-category rows plus five rows for every configured category, which
+is all the panel can display. Names are stored in compact 64-byte slots; if the
+24 KB NVS partition is full, the old cache is dropped and replaced instead of
+leaving a stale list. On boot the UI paints that cached list before the first
+network request completes. If the device is offline, or is about to power off,
+the list stays on screen and the top bar shows `OFFLINE` or `OFF`; a full-screen
+empty state is used only when there is no cached list at all.
+
+Idle power-off is enabled by default after 20 minutes. Only real interaction
+resets the timer: a BOOT/PWR press, or a successful settings/Wi-Fi change from
+the web page. Background polls do not. The timer is suspended while a recording
+is in progress, and 0 in the settings page disables it. When it fires, the
+device redraws the home screen with the `OFF` marker, waits for any held button
+to be released, drops the battery power latch, and enters deep sleep. On USB the
+board stays powered but sleeps; on battery the latch removes power completely.
+The e-paper keeps the last frame in both cases. A PWR press wakes the board
+through the `BAT_KEY`/`BAT_Control` circuit; the firmware ignores that initial
+press so it does not also run a normal single-click action. A very short tap on
+battery may not keep the latch closed until `board_init()` runs, so hold it
+briefly until the display starts updating.
+
+Boot timing is logged at `board ready`, `ui started`, first e-paper paint, Wi-Fi
+connection, and first todo fetch. These logs are the practical way to measure
+wake latency on real hardware; the values below are not measured here.
 
 When the device joins Wi-Fi it starts SNTP automatically. This is required for
 `https://` endpoints (including Tailscale MagicDNS names) because TLS
 certificate validation needs a real clock. Tailnet `100.x.y.z` addresses over
 `http://` work without a public time source, and traffic is already encrypted by
 WireGuard **if the device can actually reach the tailnet**.
+
+For `*.ts.net` hosts the firmware validates against the Let's Encrypt roots
+directly (Root YE, plus the older ISRG X1/X2 roots) instead of walking the
+server's cross-signed chain. This keeps the handshake small and avoids an RSA
+verification step that can run out of heap on a busy device. Other `https://`
+hosts still use the full Espressif CA bundle.
 
 ### Reaching a Tailscale-only service
 
@@ -180,9 +256,19 @@ Options, easiest first:
    for the options above.
 
 A MagicDNS `*.ts.net` name also needs the LAN DNS server to forward the tailnet
-domain; otherwise use the numeric `100.x.y.z` address. If HTTPS fails while HTTP
-works, check the serial log for `clock synchronised` — without a valid clock,
-certificate validation cannot succeed.
+domain; otherwise use the numeric `100.x.y.z` address. In the device settings,
+use the chosen base: the service address plus `/api` for a LAN Rolodex (for
+example `http://192.168.1.40:4000/api`), or just the Funnel host when the Funnel
+serves `/v1` and `/hooks` at the root. The firmware adds `/v1/...` or
+`/hooks/...` itself. If HTTPS fails while HTTP works, check the serial log for
+`clock synchronised` — without a valid clock, certificate validation cannot
+succeed.
+
+The device always tries the DNS server supplied by DHCP first. It also installs
+`1.1.1.1` as a backup and `8.8.8.8` as a last-resort resolver, so a local DNS
+server that blocks or cannot resolve a public `*.ts.net` Funnel name does not
+stop the device. Networks that block all external DNS will still fail; in that
+case use a LAN address or a resolver that can reach the public name.
 
 ## Repository layout
 

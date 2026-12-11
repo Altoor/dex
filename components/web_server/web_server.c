@@ -9,6 +9,7 @@
 
 #include "app_config.h"
 #include "battery.h"
+#include "board.h"
 #include "cJSON.h"
 #include "esp_check.h"
 #include "esp_http_server.h"
@@ -147,6 +148,15 @@ static esp_err_t settings_get(httpd_req_t *req)
     cJSON_AddStringToObject(root, "dynamic_slug", cfg.dynamic_slug);
     cJSON_AddStringToObject(root, "state", cfg.state);
     cJSON_AddStringToObject(root, "default_state", app_config_default_state());
+    cJSON_AddNumberToObject(root, "idle_power_off_min",
+                            cfg.idle_power_off_min);
+    cJSON *categories = cJSON_AddArrayToObject(root, "categories");
+    if (categories != NULL) {
+        for (uint8_t i = 0; i < cfg.category_count; i++) {
+            cJSON_AddItemToArray(categories,
+                                 cJSON_CreateString(cfg.categories[i]));
+        }
+    }
     add_key_fields(root, "standard_key", cfg.standard_key);
     add_key_fields(root, "dynamic_key", cfg.dynamic_key);
 
@@ -447,6 +457,81 @@ static bool copy_json_key(cJSON *root, const char *name, char *dst,
     return true;
 }
 
+static void trim_category(char *value)
+{
+    char *start = value;
+    while (*start != '\0' && isspace((unsigned char)*start)) {
+        start++;
+    }
+    if (start != value) {
+        memmove(value, start, strlen(start) + 1);
+    }
+
+    size_t len = strlen(value);
+    while (len > 0 && isspace((unsigned char)value[len - 1])) {
+        value[--len] = '\0';
+    }
+}
+
+/* A missing field leaves the saved list alone; an empty array clears it. */
+static bool copy_json_categories(cJSON *root, app_config_t *cfg)
+{
+    cJSON *list = cJSON_GetObjectItemCaseSensitive(root, "categories");
+    if (list == NULL) {
+        return true;
+    }
+    if (!cJSON_IsArray(list)) {
+        return false;
+    }
+
+    uint8_t count = 0;
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, list) {
+        if (!cJSON_IsString(item) || item->valuestring == NULL) {
+            return false;
+        }
+
+        size_t len = strlen(item->valuestring);
+        if (len == 0 || len >= APP_CONFIG_CATEGORY_LEN) {
+            return false;
+        }
+
+        char value[APP_CONFIG_CATEGORY_LEN];
+        memcpy(value, item->valuestring, len + 1);
+        trim_category(value);
+        if (value[0] == '\0') {
+            return false;
+        }
+        for (const unsigned char *p = (const unsigned char *)value; *p != '\0';
+             p++) {
+            if (iscntrl(*p)) {
+                return false;
+            }
+        }
+
+        bool duplicate = false;
+        for (uint8_t i = 0; i < count; i++) {
+            if (strcasecmp(cfg->categories[i], value) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        if (count >= APP_CONFIG_CATEGORY_MAX) {
+            return false;
+        }
+
+        snprintf(cfg->categories[count], sizeof(cfg->categories[count]), "%s",
+                 value);
+        count++;
+    }
+
+    cfg->category_count = count;
+    return true;
+}
+
 static esp_err_t settings_post(httpd_req_t *req)
 {
     if (!request_is_json(req)) {
@@ -472,7 +557,8 @@ static esp_err_t settings_post(httpd_req_t *req)
         copy_json_key(root, "standard_key", cfg.standard_key,
                       sizeof(cfg.standard_key)) &&
         copy_json_key(root, "dynamic_key", cfg.dynamic_key,
-                      sizeof(cfg.dynamic_key));
+                      sizeof(cfg.dynamic_key)) &&
+        copy_json_categories(root, &cfg);
 
     cJSON *clear_std = cJSON_GetObjectItemCaseSensitive(root, "clear_standard_key");
     if (cJSON_IsTrue(clear_std)) {
@@ -483,11 +569,26 @@ static esp_err_t settings_post(httpd_req_t *req)
         cfg.dynamic_key[0] = '\0';
     }
 
+    bool idle_ok = true;
+    cJSON *idle = cJSON_GetObjectItemCaseSensitive(root, "idle_power_off_min");
+    if (idle != NULL) {
+        if (!cJSON_IsNumber(idle) || idle->valueint < 0 ||
+            idle->valueint > APP_CONFIG_IDLE_OFF_MAX_MIN) {
+            idle_ok = false;
+        } else {
+            cfg.idle_power_off_min = (uint16_t)idle->valueint;
+        }
+    }
+
     cJSON_Delete(root);
 
     if (!fields_ok) {
         return send_error(req, "400 Bad Request",
                           "invalid or oversized settings field");
+    }
+    if (!idle_ok) {
+        return send_error(req, "400 Bad Request",
+                          "idle_power_off_min must be between 0 and 1440");
     }
     if (!valid_server_url(cfg.server_url)) {
         return send_error(req, "400 Bad Request",
@@ -508,6 +609,7 @@ static esp_err_t settings_post(httpd_req_t *req)
         return send_error(req, "500 Internal Server Error", "could not save settings");
     }
 
+    board_note_activity();
     net_client_kick(NET_KICK_ACTION);
 
     cJSON *response = cJSON_CreateObject();
@@ -559,6 +661,8 @@ static esp_err_t wifi_post(httpd_req_t *req)
         return send_error(req, "500 Internal Server Error", "could not save credentials");
     }
 
+    board_note_activity();
+
     cJSON *response = cJSON_CreateObject();
     if (response == NULL) {
         return ESP_ERR_NO_MEM;
@@ -598,6 +702,8 @@ static esp_err_t wifi_remove_post(httpd_req_t *req)
         ESP_LOGE(TAG, "remove network failed: %s", esp_err_to_name(err));
         return send_error(req, "500 Internal Server Error", "could not remove network");
     }
+
+    board_note_activity();
 
     cJSON *response = cJSON_CreateObject();
     if (response == NULL) {

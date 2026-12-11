@@ -107,6 +107,45 @@ static void copy_ip(esp_netif_t *netif, char *out, size_t len)
     }
 }
 
+/* Keep a public resolver as a backup. The DHCP-provided DNS is still tried
+ * first, so LAN names keep working; this only helps when the local resolver
+ * cannot answer (for example, it blocks or fails a public Funnel name). */
+static void ensure_dns_fallback(void)
+{
+    if (s_sta_netif == NULL) {
+        return;
+    }
+
+    esp_netif_dns_info_t current;
+    if (esp_netif_get_dns_info(s_sta_netif, ESP_NETIF_DNS_MAIN, &current) ==
+            ESP_OK &&
+        current.ip.type == ESP_IPADDR_TYPE_V4) {
+        char dns[IP4ADDR_STRLEN_MAX];
+        esp_ip4addr_ntoa(&current.ip.u_addr.ip4, dns, sizeof(dns));
+        ESP_LOGI(TAG, "DHCP DNS %s", dns);
+    }
+
+    if (esp_netif_get_dns_info(s_sta_netif, ESP_NETIF_DNS_BACKUP, &current) !=
+            ESP_OK ||
+        ESP_IP_IS_ANY(current.ip)) {
+        esp_netif_dns_info_t backup = { .ip = ESP_IP4ADDR_INIT(1, 1, 1, 1) };
+        if (esp_netif_set_dns_info(s_sta_netif, ESP_NETIF_DNS_BACKUP, &backup) ==
+            ESP_OK) {
+            ESP_LOGI(TAG, "DNS backup set to 1.1.1.1");
+        }
+    }
+
+    if (esp_netif_get_dns_info(s_sta_netif, ESP_NETIF_DNS_FALLBACK, &current) !=
+            ESP_OK ||
+        ESP_IP_IS_ANY(current.ip)) {
+        esp_netif_dns_info_t fallback = { .ip = ESP_IP4ADDR_INIT(8, 8, 8, 8) };
+        if (esp_netif_set_dns_info(s_sta_netif, ESP_NETIF_DNS_FALLBACK,
+                                   &fallback) == ESP_OK) {
+            ESP_LOGI(TAG, "DNS fallback set to 8.8.8.8");
+        }
+    }
+}
+
 static void nvs_network_key(char *buffer, size_t len, char prefix, size_t index)
 {
     snprintf(buffer, len, "wifi_%c%u", prefix, (unsigned)index);
@@ -574,6 +613,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
         s_connecting = false;
         s_connecting_ssid[0] = '\0';
         unlock();
+
+        ensure_dns_fallback();
 
         xEventGroupSetBits(s_conn_events, CONNECTED_BIT);
         ESP_LOGI(TAG, "connected to \"%s\", IP %s", s_connected_ssid, s_ip);

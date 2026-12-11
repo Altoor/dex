@@ -77,6 +77,9 @@
     .net .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .net .meta { flex: 0 0 auto; display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); }
     .net .remove { padding: 4px 8px; font-size: 11px; }
+    .cat-add { display: flex; gap: 8px; margin-top: 8px; }
+    .cat-add input { margin-top: 0; }
+    .cat-add button { flex: 0 0 auto; }
     .chip { border: 1px solid var(--line); border-radius: 999px; padding: 2px 7px; font-size: 10px; letter-spacing: .04em; }
     label { display: block; margin: 0 0 12px; font-size: 13px; font-weight: 600; color: #3d3b35; }
     input {
@@ -164,9 +167,9 @@
 
   <form id="rolodex" autocomplete="off">
     <h2>Rolodex</h2>
-    <label for="server_url">Server URL
+    <label for="server_url">Server base URL
       <input id="server_url" name="server_url" maxlength="159" placeholder="https://host.tailnet.ts.net" required>
-      <span class="hint">Use a host reachable from this Wi-Fi: a LAN IP, a Tailscale MagicDNS name, or a tailnet 100.x address. HTTPS is validated against the built-in CA bundle, so the device clock must be synced (automatic when online).</span>
+      <span class="hint">Enter the part before <code>/v1/...</code> and <code>/hooks/...</code>. A LAN Rolodex is usually <code>http://192.168.1.40:4000/api</code>; a Funnel that serves the root uses just <code>https://host.tailnet.ts.net</code>. Use a host reachable from this Wi-Fi: a LAN IP, a Tailscale MagicDNS name, or a tailnet 100.x address. HTTPS is validated against the built-in CA bundle, so the device clock must be synced (automatic when online).</span>
     </label>
     <label for="standard_key">Standard API key
       <input id="standard_key" name="standard_key" maxlength="191" placeholder="Leave blank to keep the saved key">
@@ -180,7 +183,19 @@
     <label for="state">State sent with each recording
       <input id="state" name="state" maxlength="255" placeholder="Voice note from dex">
     </label>
-    <button id="saveSettings" class="primary" type="submit">Save Rolodex settings</button>
+    <label for="idle_power_off_min">Power off after idle (minutes)
+      <input id="idle_power_off_min" name="idle_power_off_min" type="number" min="0" max="1440" step="1" inputmode="numeric" placeholder="20">
+      <span class="hint">Minutes without a button press before the device powers off. 0 disables it. A PWR click wakes the device; the last todo list stays on screen.</span>
+    </label>
+    <label for="newCategory">Todo categories
+      <span class="hint">Add up to 8 categories to cycle through on the home screen with a PWR double click. An empty list shows all categories. Names match the todo category case-insensitively.</span>
+    </label>
+    <div id="categoryList" class="networks"></div>
+    <div class="cat-add">
+      <input id="newCategory" name="newCategory" maxlength="31" placeholder="e.g. Work" autocomplete="off">
+      <button id="addCategory" class="ghost" type="button">Add</button>
+    </div>
+    <button id="saveSettings" class="primary" type="submit">Save settings</button>
     <p id="settingsMessage" class="message" role="status" aria-live="polite"></p>
   </form>
 
@@ -241,6 +256,7 @@
   const settingsMessage = $('settingsMessage');
   let busy = false;
   let pollTimer = null;
+  let categories = [];
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -254,6 +270,48 @@
   const setSettingsMessage = (text, kind = '') => {
     settingsMessage.textContent = text;
     settingsMessage.className = 'message' + (kind ? ' ' + kind : '');
+  };
+
+  const renderCategories = () => {
+    const list = $('categoryList');
+    if (!categories.length) {
+      list.innerHTML = '<div class="muted">No categories yet — showing all todos.</div>';
+      return;
+    }
+    list.innerHTML = categories.map((name, index) => `
+      <div class="net">
+        <span class="name">${esc(name)}</span>
+        <button class="ghost remove" type="button" data-index="${index}">Remove</button>
+      </div>
+    `).join('');
+    list.querySelectorAll('.remove').forEach((button) => {
+      button.addEventListener('click', () => {
+        categories.splice(Number(button.dataset.index), 1);
+        renderCategories();
+      });
+    });
+  };
+
+  const addCategory = () => {
+    const input = $('newCategory');
+    const value = input.value.trim();
+    if (!value) return;
+    if (value.length > 31) {
+      setSettingsMessage('Category names are limited to 31 characters.', 'bad');
+      return;
+    }
+    if (categories.some((name) => name.toLowerCase() === value.toLowerCase())) {
+      setSettingsMessage('That category is already in the list.', 'bad');
+      return;
+    }
+    if (categories.length >= 8) {
+      setSettingsMessage('At most 8 categories can be added.', 'bad');
+      return;
+    }
+    categories.push(value);
+    input.value = '';
+    renderCategories();
+    setSettingsMessage('');
   };
 
   const api = async (path, options = {}) => {
@@ -376,6 +434,12 @@
       $('server_url').value = cfg.server_url || '';
       $('dynamic_slug').value = cfg.dynamic_slug || '';
       $('state').value = cfg.state || cfg.default_state || '';
+      $('idle_power_off_min').value =
+        cfg.idle_power_off_min === undefined ? 20 : cfg.idle_power_off_min;
+      categories = Array.isArray(cfg.categories)
+        ? cfg.categories.filter((name) => typeof name === 'string').slice(0, 8)
+        : [];
+      renderCategories();
 
       const std = $('standard_key');
       std.value = '';
@@ -512,6 +576,14 @@
     $('reveal').textContent = show ? 'Hide' : 'Show';
   });
 
+  $('addCategory').addEventListener('click', addCategory);
+  $('newCategory').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      addCategory();
+    }
+  });
+
   settingsForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const button = $('saveSettings');
@@ -520,6 +592,7 @@
     setSettingsMessage('');
 
     try {
+      const idleInput = $('idle_power_off_min').value.trim();
       await api('/api/settings', {
         method: 'POST',
         body: JSON.stringify({
@@ -528,6 +601,8 @@
           dynamic_slug: $('dynamic_slug').value.trim(),
           dynamic_key: $('dynamic_key').value.trim(),
           state: $('state').value.trim(),
+          idle_power_off_min: idleInput === '' ? 20 : Math.round(Number(idleInput)),
+          categories,
         }),
       });
       setSettingsMessage('Saved. Leave key fields blank to keep the existing keys.', 'good');
@@ -539,7 +614,7 @@
       setSettingsMessage('Could not save: ' + err.message, 'bad');
     } finally {
       button.disabled = false;
-      button.textContent = 'Save Rolodex settings';
+      button.textContent = 'Save settings';
     }
   });
 
